@@ -43,6 +43,8 @@ type Message struct {
 	InputReply bool
 	// ResourceInput is a framework-generated resource result, not a user turn.
 	ResourceInput bool
+	// ContextSummary marks generated history summaries. It is local-only metadata.
+	ContextSummary bool
 	// ReasoningContent captures thinking-model output (e.g. Gemini's reasoning_content).
 	// Always stripped before any outbound request.
 	ReasoningContent string
@@ -205,6 +207,7 @@ type ChatRequest struct {
 	Temperature    float64         `json:"temperature,omitempty"`
 	MaxTokens      *int            `json:"max_tokens,omitempty"`
 	Stream         bool            `json:"stream,omitempty"`
+	StreamOptions  *StreamOptions  `json:"stream_options,omitempty"`
 	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
 }
 
@@ -224,9 +227,21 @@ type Choice struct {
 
 // Usage represents token usage info.
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens              int  `json:"prompt_tokens"`
+	CompletionTokens          int  `json:"completion_tokens"`
+	TotalTokens               int  `json:"total_tokens"`
+	CachedPromptTokens        int  `json:"cached_prompt_tokens,omitempty"`
+	CacheWriteTokens          int  `json:"cache_write_tokens,omitempty"`
+	CacheReported             bool `json:"cache_reported,omitempty"`
+	CacheReadReported         bool `json:"cache_read_reported,omitempty"`
+	CacheObservedPromptTokens int  `json:"cache_observed_prompt_tokens,omitempty"`
+	CachePartial              bool `json:"cache_partial,omitempty"`
+	CacheRatioUnavailable     bool `json:"cache_ratio_unavailable,omitempty"`
+}
+
+// StreamOptions requests additional fields from providers that support them.
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage,omitempty"`
 }
 
 // StreamToolCall is a tool call delta in a streaming chunk (has Index).
@@ -594,12 +609,13 @@ func isJSONComplete(s string) bool {
 // Returns the assembled message and token usage (if reported by the provider).
 func (c *Client) ChatCompletionStream(ctx context.Context, messages []Message, tools []ToolDef, temperature float64, callback StreamCallback, toolCallStreamCb ToolCallStreamCb) (*Message, *Usage, error) {
 	req := ChatRequest{
-		Model:       c.model,
-		Messages:    c.prepareMessages(messages),
-		Tools:       tools,
-		Temperature: temperature,
-		MaxTokens:   c.maxTokensPtr(),
-		Stream:      true,
+		Model:         c.model,
+		Messages:      c.prepareMessages(messages),
+		Tools:         tools,
+		Temperature:   temperature,
+		MaxTokens:     c.maxTokensPtr(),
+		Stream:        true,
+		StreamOptions: &StreamOptions{IncludeUsage: true},
 	}
 
 	bodyBytes, err := json.Marshal(req)
@@ -614,9 +630,10 @@ func (c *Client) ChatCompletionStream(ctx context.Context, messages []Message, t
 	const maxAttempts = 3
 	var resp *http.Response
 	var statusCode int
+	skipBackoff := false
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
+		if attempt > 0 && !skipBackoff {
 			delay := time.Duration(1<<uint(attempt-1)) * time.Second
 			select {
 			case <-ctx.Done():
@@ -627,6 +644,7 @@ func (c *Client) ChatCompletionStream(ctx context.Context, messages []Message, t
 				fmt.Printf("[DEBUG] LLM stream retry %d/%d after HTTP %d\n", attempt+1, maxAttempts, statusCode)
 			}
 		}
+		skipBackoff = false
 
 		httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
 		if err != nil {
@@ -648,6 +666,16 @@ func (c *Client) ChatCompletionStream(ctx context.Context, messages []Message, t
 		}
 		errBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if c.retryWithoutStreamOptions(statusCode, errBody, req.StreamOptions != nil) {
+			req.StreamOptions = nil
+			bodyBytes, err = json.Marshal(req)
+			if err != nil {
+				return nil, nil, fmt.Errorf("marshal fallback request: %w", err)
+			}
+			attempt-- // This validation fallback does not consume a retry attempt.
+			skipBackoff = true
+			continue
+		}
 		if isRetryableError(statusCode, errBody) && attempt < maxAttempts-1 {
 			continue
 		}
@@ -760,4 +788,67 @@ func (c *Client) ChatCompletionStream(ctx context.Context, messages []Message, t
 	}
 
 	return result, lastUsage, nil
+}
+
+func (c *Client) retryWithoutStreamOptions(status int, body []byte, optionsSent bool) bool {
+	if !optionsSent || (status != http.StatusBadRequest && status != http.StatusUnprocessableEntity) {
+		return false
+	}
+	var decoded map[string]json.RawMessage
+	if json.Unmarshal(body, &decoded) == nil {
+		// Inspect only error fields, never the echoed request body or arbitrary
+		// response metadata that may independently contain "unknown", etc.
+		if rejectedParameter(decoded["param"], decoded["code"]) || rejectedParameter(decoded["parameter"], decoded["code"]) {
+			return true
+		}
+		if rejectedMessage(decoded["message"]) {
+			return true
+		}
+		var apiError map[string]json.RawMessage
+		if json.Unmarshal(decoded["error"], &apiError) == nil {
+			if rejectedParameter(apiError["param"], apiError["code"]) || rejectedParameter(apiError["parameter"], apiError["code"]) {
+				return true
+			}
+			if rejectedMessage(apiError["message"]) {
+				return true
+			}
+		}
+		return false
+	}
+	// Some compatible servers return a plain-text validation message.
+	return explicitStreamOptionRejection(string(body))
+}
+
+func rejectedParameter(paramRaw, codeRaw json.RawMessage) bool {
+	var param, code string
+	_ = json.Unmarshal(paramRaw, &param)
+	_ = json.Unmarshal(codeRaw, &code)
+	target := strings.ToLower(param)
+	if !strings.Contains(target, "stream_options") && !strings.Contains(target, "include_usage") {
+		return false
+	}
+	code = strings.ToLower(code)
+	for _, token := range []string{"unsupported", "unrecognized", "unrecognised", "unknown", "unexpected", "extra", "invalid", "not_allowed", "not_supported"} {
+		if strings.Contains(code, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func rejectedMessage(raw json.RawMessage) bool {
+	var message string
+	if json.Unmarshal(raw, &message) != nil {
+		return false
+	}
+	return explicitStreamOptionRejection(message)
+}
+
+func explicitStreamOptionRejection(message string) bool {
+	message = strings.ToLower(message)
+	const reject = `(?:unsupported|unrecognized|unrecognised|unknown|unexpected|extra|invalid|not supported|not allowed)`
+	const target = `(?:stream_options|include_usage)`
+	before := regexp.MustCompile(reject + `\s+(?:request\s+)?(?:parameter|field|argument|option)\s*[:'\x60"]?\s*` + target + `\b`)
+	after := regexp.MustCompile(`\b` + target + `(?:\s+(?:parameter|field|argument|option))?\s*(?:is\s+)?` + reject + `\b`)
+	return before.MatchString(message) || after.MatchString(message)
 }

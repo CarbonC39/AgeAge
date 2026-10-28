@@ -108,10 +108,15 @@ func TestChatCompletionStreamAssemblesContentAndUsage(t *testing.T) {
 		if !request.Stream || request.Model != "test-model" {
 			t.Errorf("request = %#v", request)
 		}
+		if request.StreamOptions == nil || !request.StreamOptions.IncludeUsage {
+			t.Errorf("stream_options.include_usage missing: %#v", request.StreamOptions)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}`)
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+		fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}}}`)
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "data: [DONE]")
 		fmt.Fprintln(w)
@@ -135,8 +140,78 @@ func TestChatCompletionStreamAssemblesContentAndUsage(t *testing.T) {
 	if message.Content != "hello" || streamed.String() != "hello" {
 		t.Fatalf("message=%q callback=%q", message.Content, streamed.String())
 	}
-	if usage == nil || usage.TotalTokens != 5 {
+	if usage == nil || usage.TotalTokens != 5 || usage.CachedPromptTokens != 1 {
 		t.Fatalf("usage = %#v", usage)
+	}
+}
+
+func TestChatCompletionStreamRetriesWithoutRejectedStreamOptions(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if requests == 1 {
+			if len(body["stream_options"]) == 0 {
+				t.Error("first request omitted stream_options")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"Unsupported parameter: stream_options"}}`)
+			return
+		}
+		if _, exists := body["stream_options"]; exists {
+			t.Error("fallback request retained stream_options")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	defer server.Close()
+	client := NewClient("", server.URL, "model", false, 0)
+	if _, _, err := client.ChatCompletionStream(context.Background(), []Message{{Role: "user", Content: "hello"}}, nil, 0, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2 {
+		t.Fatalf("requests=%d, want 2", requests)
+	}
+}
+
+func TestChatCompletionStreamDoesNotRetryUnrelatedBadRequest(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"invalid API key"}}`)
+	}))
+	defer server.Close()
+	client := NewClient("", server.URL, "model", false, 0)
+	if _, _, err := client.ChatCompletionStream(context.Background(), []Message{{Role: "user", Content: "hello"}}, nil, 0, nil, nil); err == nil {
+		t.Fatal("expected HTTP 400 error")
+	}
+	if requests != 1 {
+		t.Fatalf("requests=%d, want 1", requests)
+	}
+}
+
+func TestChatCompletionStreamDoesNotRetryUnknownModelWithEchoedOptions(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var req map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"Unknown model: model-x"},"request":{"stream_options":{"include_usage":true}}}`)
+	}))
+	defer server.Close()
+	client := NewClient("", server.URL, "model-x", false, 0)
+	if _, _, err := client.ChatCompletionStream(context.Background(), []Message{{Role: "user", Content: "hello"}}, nil, 0, nil, nil); err == nil {
+		t.Fatal("expected HTTP 400 error")
+	}
+	if requests != 1 {
+		t.Fatalf("requests=%d, want 1", requests)
 	}
 }
 

@@ -322,6 +322,21 @@ func (u *cliUI) printUsage(usage llm.Usage) {
 	turn := fmt.Sprintf("↑ %d  ↓ %d  ∑ %d tokens",
 		usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens)
 	fmt.Println(stDim.Render("  " + turn))
+	if usage.CacheReadReported {
+		if ratio, ok := usage.CacheRatio(); ok {
+			coverage := ""
+			if usage.CachePartial {
+				coverage = "; partial coverage"
+			}
+			fmt.Println(stDim.Render(fmt.Sprintf("  cached prompt %d of %d observed (%.0f%%%s)", usage.CachedPromptTokens, usage.CacheObservedPromptTokens, ratio*100, coverage)))
+		} else {
+			fmt.Println(stDim.Render(fmt.Sprintf("  cached prompt %d (ratio unavailable)", usage.CachedPromptTokens)))
+		}
+	} else if usage.CacheReported {
+		fmt.Println(stDim.Render("  cache read usage unavailable"))
+	} else {
+		fmt.Println(stDim.Render("  cache usage unavailable"))
+	}
 
 	// Session-cumulative line with optional cost.
 	inCost, outCost := costPer1M(u.model)

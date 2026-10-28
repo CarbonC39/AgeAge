@@ -55,13 +55,13 @@ Returning text without calling it is not treated as a final answer — the loop 
 1. Core rules (finish_task instruction, language rule, quality requirements)
 2. `AGENT.md` behavioral directives (`{ageage-dir}/data/AGENT.md`)
 3. `SOUL.md` personality — serve/connect mode only (`{ageage-dir}/data/SOUL.md`)
-4. CONTEXT.md of the active session (injected when non-empty)
+4. Context-notes instructions (actual session path and contents arrive in the trailing context block)
 5. Credential hint (when credentials are configured)
 6. Framework documentation hint (pointer to `.ageage/docs/`)
 7. Active skill instructions (changes per skill; only section that varies per turn)
 
 Sections 1–6 are identical across turns → KV-cache hits.
-Edits to AGENT.md or CONTEXT.md take effect from the **next** LLM call.
+Session CONTEXT.md edits are reflected at the next model call through its trailing context block. AGENT.md changes apply when the system prompt is rebuilt for a run or skill transition.
 
 ---
 
@@ -157,3 +157,14 @@ content after the tool-result batch. Pass a reference in a delegated task when
 a child needs the file. Framework-generated resource messages are tool results,
 not new user requests. Unsupported formats or disabled vision without a converter
 are reported by `file_read`.
+
+
+## Context budgets and recoverable output
+
+History is preserved until the configured soft input budget requires compaction.
+Complete tool batches and the current task are retained. Generated summaries are
+saved with session history. Large tool outputs carry full-output references;
+read additional lines with file_read instead of assuming a preview is complete.
+For a long single line, use start_byte and max_bytes (default16384, max65536),
+without line-range parameters. Active session notes are supplied with their exact
+path in context_notes; always write that path instead of guessing a global file.

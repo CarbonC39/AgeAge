@@ -141,3 +141,13 @@ Tests use fake models, channels and local HTTP protocol fixtures. They cover
 capability fallback, thread routing and restoration, session binding invariants,
 metadata/preview persistence, pending multimodal answers, renderer completion,
 notification policies and CLI callback compatibility.
+
+
+## Context lifetime
+
+Session history persists generated context summaries while excluding only the
+rebuildable base prompt. Model calls refresh bounded notes from the exact session
+CONTEXT.md path in a trailing context block. Full tool-output resources remain
+readable by reference after previewing, compaction, summarization and reload.
+Tool history is compacted under the shared soft input budget; summaries, when
+enabled, can run between complete tool batches inside a single long task.

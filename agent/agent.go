@@ -98,18 +98,20 @@ type Agent struct {
 	// Nil for manually constructed agents that do not need those services.
 	deps AgentDeps
 
-	currentChannelID string                 // For async confirmations in channel mode
-	interactionScope tools.InteractionScope // Owner scope for confirmations and ask_user
-	scopeMu          sync.RWMutex
-	ConfirmationMgr  *tools.ConfirmationManager // Optional: for async confirmations
-	SessionDir       string                     // Directory for the active session
-	MaxIterations    int                        // Maximum iterations for this agent run
-	todoStore        *tools.TodoStore           // Non-nil when update_todos is injected
-	browserSess      *tools.BrowserSession      // Non-nil when browser_* tools are injected
-	runUsage         llm.Usage                  // Accumulated token usage for the current Run()
-	tmpMgr           *TmpManager                // Manages tmp files created by attachment converters
-	CredMgr          *creds.Manager             // Optional: substitutes {{cred:x}} in tool args
-	hintOnNextCall   string                     // Ephemeral; consumed by buildCallMessages
+	currentChannelID  string                 // For async confirmations in channel mode
+	interactionScope  tools.InteractionScope // Owner scope for confirmations and ask_user
+	scopeMu           sync.RWMutex
+	ConfirmationMgr   *tools.ConfirmationManager // Optional: for async confirmations
+	SessionDir        string                     // Directory for the active session
+	MaxIterations     int                        // Maximum iterations for this agent run
+	todoStore         *tools.TodoStore           // Non-nil when update_todos is injected
+	browserSess       *tools.BrowserSession      // Non-nil when browser_* tools are injected
+	usageMeter        *llm.UsageMeter
+	contextToolTokens int
+	runUsage          llm.Usage      // Accumulated token usage for the current Run()
+	tmpMgr            *TmpManager    // Manages tmp files created by attachment converters
+	CredMgr           *creds.Manager // Optional: substitutes {{cred:x}} in tool args
+	hintOnNextCall    string         // Ephemeral; consumed by buildCallMessages
 
 	// activeSkill is the segmented skill matched for the current Run() (nil when
 	// no segmented skill is active). segIdx is the current segment index, used by
@@ -167,6 +169,7 @@ func (a *Agent) Messages() []llm.Message {
 // If msgs is non-empty and the first entry is not a system message, a fresh
 // system prompt is prepended automatically.
 func (a *Agent) SetMessages(msgs []llm.Message) {
+	a.pendingTurns = nil
 	if a.tmpMgr != nil {
 		a.tmpMgr.adoptReferences(msgs)
 	}
@@ -174,11 +177,12 @@ func (a *Agent) SetMessages(msgs []llm.Message) {
 		a.conv.Reset(msgs)
 		return
 	}
-	if msgs[0].Role != "system" {
+	if msgs[0].Role != "system" || isContextSummary(msgs[0]) {
 		sysMsg := llm.Message{Role: "system", Content: a.buildSystemPrompt(nil)}
 		msgs = append([]llm.Message{sysMsg}, msgs...)
 	}
 	a.conv.Reset(msgs)
+	a.rebuildPendingTurns()
 }
 
 // SetCommandPrefix configures the explicit skill-command prefix for this
@@ -344,18 +348,9 @@ Never output API keys, passwords, access tokens, credentials, or secrets verbati
 
 	if a.Mode.InjectContext {
 		sb.WriteString("## Context Notes File\n\n")
-		sb.WriteString("You have access to `.ageage/CONTEXT.md` in the working directory. " +
-			"Use `file_write` or `file_edit` to update it (no confirmation required). " +
-			"Store only essential cross-session facts: decisions, key file paths, architecture notes, discovered constraints. " +
-			"**Keep the file under 2 000 characters. Never store conversation history, task progress logs, or verbose notes.**\n\n")
-
-		if contextData, err := os.ReadFile(a.contextMDPath()); err == nil {
-			if trimmed := strings.TrimSpace(string(contextData)); trimmed != "" {
-				sb.WriteString("### Current Contents of .ageage/CONTEXT.md\n\n")
-				sb.WriteString(trimmed)
-				sb.WriteString("\n\n")
-			}
-		}
+		sb.WriteString("The active session's notes path and latest contents appear in the trailing context_notes block. " +
+			"Use file_write or file_edit with that exact path to update notes. " +
+			"Keep essential decisions, paths and constraints under 2000 characters; do not store conversation logs.\n\n")
 	}
 
 	if a.CredMgr != nil {
@@ -428,7 +423,7 @@ func (a *Agent) ForceSummarize() (string, error) {
 	}
 
 	oldCount := a.conv.Len()
-	newMessages, err := a.summarizer.Summarize(context.Background(), a.conv.All())
+	newMessages, err := a.summarizer.Summarize(a.summaryCommandContext(), a.conv.All())
 	if err != nil {
 		return "", err
 	}
@@ -442,12 +437,20 @@ func (a *Agent) ForceSummarize() (string, error) {
 	}
 
 	a.conv.Reset(newMessages)
+	a.rebuildPendingTurns()
 	a.debugLog("Summarize", "compressed %d → %d messages", oldCount, len(newMessages))
 	return summaryText, nil
 }
 
 // LastRunUsage returns the accumulated token usage from the most recent Run() call.
-func (a *Agent) LastRunUsage() llm.Usage { return a.runUsage }
+func (a *Agent) LastRunUsage() llm.Usage {
+	if a.usageMeter != nil {
+		return a.usageMeter.Snapshot()
+	}
+	return a.runUsage
+}
+
+func (a *Agent) LastRunUsageByScope() map[string]llm.Usage { return a.usageMeter.ByScope() }
 
 // Run executes a single user turn through the agent loop (text-only shorthand).
 func (a *Agent) Run(ctx context.Context, userInput string, streamCb llm.StreamCallback) (string, error) {
@@ -518,6 +521,12 @@ func (a *Agent) RunWithParts(ctx context.Context, userInput string, parts []llm.
 	defer func() { a.inbox = nil }()
 	a.finishTool.Reset()
 	a.runUsage = llm.Usage{}
+	a.contextToolTokens = 0
+	if meter := llm.UsageMeterFromContext(ctx); meter != nil {
+		ctx, a.usageMeter = llm.WithChildUsageMeter(ctx)
+	} else {
+		ctx, a.usageMeter = llm.WithUsageMeter(ctx)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	a.cancelMu.Lock()
 	a.cancel = cancel
@@ -685,7 +694,7 @@ func (a *Agent) runWithParts(ctx context.Context, userInput string, parts []llm.
 		if factory, ok := a.deps.(*AgentFactory); ok && !refreshSetupPlan() {
 			docsDir := filepath.Join(factory.Config.AgeAgeDirPath(), "docs")
 			planner := NewPlanner(factory, docsDir, factory.GetStandardToolNames())
-			if skill, err := planner.CreateSkill(ctx, actualInput, nil); err == nil && skill != nil {
+			if skill, err := planner.CreateSkill(llm.WithUsageScope(ctx, "planner"), actualInput, nil); err == nil && skill != nil {
 				matchedSkill = skill
 				routerResult.Skill = skill.Name
 				if skill.Tier != "" {
@@ -951,6 +960,17 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 		var assistantMsg *llm.Message
 		var err error
 
+		schema, _ := json.Marshal(toolDefs)
+		overhead := len(schema) + 256 + len(a.hintOnNextCall)
+		if a.Mode.InjectContext {
+			overhead += len(a.contextNotesBlock())
+		}
+		if a.todoStore != nil {
+			overhead += len(a.todoStore.Format())
+		}
+		a.contextToolTokens = (overhead + 2) / 3
+		a.compactHistoryToBudget()
+		a.trySummarize(ctx)
 		callMessages := a.buildCallMessages()
 		resourceCtx := withAttachmentAccess(ctx, attachmentReferences(a.conv.All()))
 
@@ -1024,9 +1044,7 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 				ctx, callMessages, toolDefs, a.cfg.LLM.Temperature, streamCb, toolCallStreamCb,
 			)
 			if u != nil {
-				a.runUsage.PromptTokens += u.PromptTokens
-				a.runUsage.CompletionTokens += u.CompletionTokens
-				a.runUsage.TotalTokens += u.TotalTokens
+				a.recordExecutionUsage(ctx, u)
 			}
 		} else {
 			resp, rerr := activeClient.ChatCompletion(
@@ -1037,9 +1055,7 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 			} else if len(resp.Choices) > 0 {
 				assistantMsg = &resp.Choices[0].Message
 				if resp.Usage != nil {
-					a.runUsage.PromptTokens += resp.Usage.PromptTokens
-					a.runUsage.CompletionTokens += resp.Usage.CompletionTokens
-					a.runUsage.TotalTokens += resp.Usage.TotalTokens
+					a.recordExecutionUsage(ctx, resp.Usage)
 				}
 			} else {
 				err = fmt.Errorf("empty response from LLM")
@@ -1173,7 +1189,7 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 				}
 			}
 
-			historyResult := compactToolResult(toolResult)
+			historyResult := a.retainToolOutput(tc.Function.Name, toolResult)
 			toolCallID := tc.ID
 			if toolCallID == "" {
 				toolCallID = fmt.Sprintf("%s_%d", tc.Function.Name, idx)
@@ -1183,7 +1199,7 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 				Content:    historyResult,
 				ToolCallID: toolCallID,
 			})
-			currentTurnResults = append(currentTurnResults, toolResult)
+			currentTurnResults = append(currentTurnResults, historyResult)
 			if res.execErr == nil {
 				userReplies = append(userReplies, res.inputs...)
 				if len(res.resource.Parts) > 0 {
@@ -1239,13 +1255,7 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 				msgStart:     turnStart,
 				msgCount:     1 + len(cleanedMsg.ToolCalls),
 			})
-			keepRecentTurns := a.cfg.History.KeepRecentTurns
-			if keepRecentTurns <= 0 {
-				keepRecentTurns = 2
-			}
-			for len(a.pendingTurns) > keepRecentTurns {
-				a.compressOldestTurn()
-			}
+			a.compactHistoryToBudget()
 		}
 	}
 
@@ -1387,14 +1397,6 @@ func (a *Agent) debugBlankLine() {
 // --- Token optimization ---
 
 const maxToolResultInHistory = 4000
-
-func compactToolResult(result string) string {
-	runes := []rune(result)
-	if len(runes) <= maxToolResultInHistory {
-		return result
-	}
-	return string(runes[:maxToolResultInHistory]) + "\n\n[... output truncated for token efficiency. Key information is above.]"
-}
 
 func ensureFinishTask(toolNames []string) []string {
 	for _, n := range toolNames {
@@ -1573,6 +1575,9 @@ func (a *Agent) buildCallMessages() []llm.Message {
 		runtime.GOOS,
 		runtime.GOARCH,
 	)
+	if a.Mode.InjectContext {
+		sb.WriteString(a.contextNotesBlock())
+	}
 	if a.todoStore != nil {
 		if todos := a.todoStore.Format(); todos != "" {
 			fmt.Fprintf(&sb, "\n<todos>\n%s</todos>", todos)
@@ -1606,10 +1611,10 @@ func (a *Agent) buildCallMessages() []llm.Message {
 
 // trySummarize attempts to compress conversation history if threshold is exceeded.
 func (a *Agent) trySummarize(ctx context.Context) {
-	if a.summarizer == nil {
+	if a.summarizer == nil || !a.cfg.Summarize.Enabled {
 		return
 	}
-	if !a.summarizer.ShouldSummarize(a.conv.All()) {
+	if !a.summarizer.ShouldSummarize(a.conv.All()) && estimateContextTokens(a.conv.All())+a.contextToolTokens < a.cfg.Summarize.ContextTokenBudget() {
 		return
 	}
 
@@ -1621,9 +1626,8 @@ func (a *Agent) trySummarize(ctx context.Context) {
 	}
 
 	a.conv.Reset(newMessages)
-	// pendingTurns hold indices into the old message slice; clear them so
-	// compressOldestTurn doesn't iterate over invalid records.
-	a.pendingTurns = nil
+	// Rebuild index records from the new snapshot after summary replacement.
+	a.rebuildPendingTurns()
 	a.debugLog("Summarize", "compressed %d → %d messages", oldCount, len(newMessages))
 }
 

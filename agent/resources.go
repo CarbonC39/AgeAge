@@ -21,8 +21,9 @@ import (
 var attachmentReferencePattern = regexp.MustCompile(`attachment:att-[a-f0-9]{32}`)
 
 type attachmentMetadata struct {
-	Filename string `json:"filename"`
-	MIMEType string `json:"mime_type"`
+	Filename   string `json:"filename"`
+	MIMEType   string `json:"mime_type"`
+	ToolOutput bool   `json:"tool_output,omitempty"`
 }
 
 type cachedRead struct {
@@ -43,8 +44,12 @@ func (t *TmpManager) metadataPath(ref string) string {
 }
 
 func (t *TmpManager) saveMetadata(path string, att attachment.Attachment) error {
+	return t.saveResourceMetadata(path, attachmentMetadata{Filename: att.Filename, MIMEType: cleanMIME(att.MIMEType)})
+}
+
+func (t *TmpManager) saveResourceMetadata(path string, metadata attachmentMetadata) error {
 	metadataPath := t.metadataPath(t.Reference(path))
-	data, err := json.Marshal(attachmentMetadata{Filename: att.Filename, MIMEType: cleanMIME(att.MIMEType)})
+	data, err := json.Marshal(metadata)
 	if err != nil {
 		return err
 	}
@@ -209,6 +214,22 @@ func (a *Agent) readResource(ctx context.Context, path string, startLine, endLin
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return tools.Result{}, true, fmt.Errorf("not a regular file")
+	}
+	if start, max, ok := tools.FileByteRange(ctx); ok {
+		var header [512]byte
+		n, readErr := f.Read(header[:])
+		if readErr != nil && readErr != io.EOF {
+			return tools.Result{}, true, readErr
+		}
+		if !metadata.ToolOutput && n > 0 && !strings.HasPrefix(http.DetectContentType(header[:n]), "text/") {
+			return tools.Result{}, true, fmt.Errorf("byte ranges require a text file; read this document or image without byte parameters")
+		}
+		text, err := tools.ReadTextByteRange(ctx, f, start, max)
+		return tools.Result{Text: text, Resources: resourceList(ref)}, true, err
+	}
+	if metadata.ToolOutput {
+		text, err := readOutputLines(ctx, f, startLine, endLine)
+		return tools.Result{Text: text, Resources: resourceList(ref)}, true, err
 	}
 	var header [512]byte
 	n, err := f.Read(header[:])

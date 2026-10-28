@@ -4,190 +4,221 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"ageage/config"
 	"ageage/llm"
 )
 
+const previousSummaryPrefix = "[Previous conversation summary]"
+
 // Summarizer compresses conversation history to save tokens.
 type Summarizer struct {
-	cfg    *config.Config
-	client ChatClient
-	debug  bool
+	cfg           *config.Config
+	client        ChatClient
+	debug         bool
+	clientFactory func(string, string, string, bool, int) ChatClient
 }
 
-// NewSummarizer creates a new Summarizer.
 func NewSummarizer(cfg *config.Config, client ChatClient, debug bool) *Summarizer {
-	return &Summarizer{
-		cfg:    cfg,
-		client: client,
-		debug:  debug,
-	}
+	return &Summarizer{cfg: cfg, client: client, debug: debug, clientFactory: func(key, url, model string, debug bool, maxTokens int) ChatClient {
+		return llm.NewClient(key, url, model, debug, maxTokens)
+	}}
 }
 
-// ShouldSummarize returns true if the messages exceed the threshold.
-// Counts assistant messages: each LLM iteration produces exactly one, whether
-// it comes from a new user turn (multi-turn chat) or a tool-call round (sub-agents).
-// This ensures the threshold applies equally to main agents and pipeline/delegate
-// sub-agents, which have only one user message but can accumulate many iterations.
+func isContextSummary(m llm.Message) bool {
+	return m.ContextSummary || (m.Role == "system" && strings.HasPrefix(m.Content, previousSummaryPrefix))
+}
+
+// estimateContextTokens is deliberately conservative and ignores image data URIs.
+func estimateContextTokens(messages []llm.Message) int {
+	total := 0
+	for _, m := range messages {
+		bytes := 0
+		images := 0
+		if len(m.Parts) > 0 {
+			for _, p := range m.Parts {
+				if p.Type == "image_url" {
+					images++
+					continue
+				}
+				if p.Type == "text" {
+					bytes += len(p.Text)
+				}
+			}
+		} else {
+			bytes = len(m.Content)
+		}
+		for _, tc := range m.ToolCalls {
+			bytes += len(tc.Function.Name) + len(tc.Function.Arguments)
+		}
+		if m.Role == "tool" {
+			bytes += len(m.ToolCallID)
+		}
+		total += (bytes+2)/3 + 8 + images*2048
+	}
+	return total
+}
+
 func (s *Summarizer) ShouldSummarize(messages []llm.Message) bool {
 	if !s.cfg.Summarize.Enabled {
 		return false
 	}
-
 	rounds := 0
 	for _, m := range messages {
 		if m.Role == "assistant" {
 			rounds++
 		}
 	}
-
-	return rounds > s.cfg.Summarize.Threshold
+	return rounds > s.cfg.Summarize.Threshold || estimateContextTokens(messages) >= s.cfg.Summarize.ContextTokenBudget()
 }
 
-// SetClient replaces the LLM client used to build the summarization client.
-// Called by Agent.SetLLMClient so the summarizer tracks credential changes.
-func (s *Summarizer) SetClient(client ChatClient) {
-	s.client = client
-}
+func (s *Summarizer) SetClient(client ChatClient) { s.client = client }
 
-// Summarize compresses older messages into a summary, keeping recent messages intact.
-// Returns the new message list with summary replacing old messages.
+// Summarize retains a suffix beginning at a complete exchange boundary. The most
+// recent external user request is copied forward as an explicit task anchor.
 func (s *Summarizer) Summarize(ctx context.Context, messages []llm.Message) ([]llm.Message, error) {
-	keepRecent := s.cfg.Summarize.KeepRecent
-	if keepRecent < 2 {
-		keepRecent = 2
+	keep := s.cfg.Summarize.KeepRecent
+	if keep < 2 {
+		keep = 2
 	}
-
-	// Find the split point: keep system message + last N messages.
-	if len(messages) <= keepRecent+1 {
-		return messages, nil // Not enough messages to summarize.
+	start := 0
+	var system *llm.Message
+	if len(messages) > 0 && messages[0].Role == "system" && !isContextSummary(messages[0]) {
+		system = &messages[0]
+		start = 1
 	}
-
-	// Separate system message, old messages, and recent messages.
-	var systemMsg *llm.Message
-	startIdx := 0
-	if len(messages) > 0 && messages[0].Role == "system" {
-		systemMsg = &messages[0]
-		startIdx = 1
+	cut := len(messages) - keep
+	if cut < start {
+		cut = start
 	}
-
-	cutPoint := len(messages) - keepRecent
-	// Don't cut inside a tool-call exchange: walk back to a user-message boundary
-	// so recentMessages never starts with orphaned role:"tool" messages.
-	for cutPoint > startIdx && (messages[cutPoint].Role != "user" || messages[cutPoint].InputReply || messages[cutPoint].ResourceInput) {
-		cutPoint--
+	// A tool response is valid only with its assistant call. Move backward over
+	// any response/resource group until the first complete exchange boundary.
+	for cut > start && (messages[cut].Role == "tool" || messages[cut].ResourceInput || messages[cut].InputReply) {
+		cut--
 	}
-	oldMessages := messages[startIdx:cutPoint]
-	recentMessages := messages[cutPoint:]
-
-	if len(oldMessages) == 0 {
+	if cut <= start {
 		return messages, nil
 	}
-
-	// Build the conversation text to summarize.
-	var convText strings.Builder
-	for _, m := range oldMessages {
+	anchor := -1
+	for i := len(messages) - 1; i >= start; i-- {
+		if messages[i].Role == "user" && !messages[i].InputReply && !messages[i].ResourceInput {
+			anchor = i
+			break
+		}
+	}
+	old := make([]llm.Message, 0, cut-start)
+	for i := start; i < cut; i++ {
+		old = append(old, messages[i])
+	}
+	if len(old) == 0 {
+		return messages, nil
+	}
+	meaningful := false
+	for _, m := range old {
+		if m.Role == "assistant" || m.Role == "tool" || isContextSummary(m) {
+			meaningful = true
+			break
+		}
+	}
+	if !meaningful {
+		return messages, nil
+	}
+	// If the task anchor would be summarized, retain a copy after the summary.
+	var anchorMsg *llm.Message
+	if anchor >= start && anchor < cut {
+		anchorMsg = &messages[anchor]
+	}
+	var transcript strings.Builder
+	for _, m := range old {
 		switch m.Role {
 		case "system":
-			if strings.HasPrefix(m.Content, "[Previous conversation summary]") {
-				summary := strings.TrimPrefix(m.Content, "[Previous conversation summary]\n")
-				convText.WriteString(fmt.Sprintf("Earlier summary: %s\n", summary))
+			if isContextSummary(m) {
+				transcript.WriteString("Earlier summary: " + m.TextContent() + "\n")
 			}
 		case "user":
-			convText.WriteString(fmt.Sprintf("User: %s\n", m.TextContent()))
+			if m.Parts != nil {
+				for _, p := range m.Parts {
+					if p.Type == "text" {
+						transcript.WriteString("User: " + p.Text + "\n")
+					} else if p.Type == "image_url" {
+						transcript.WriteString("User supplied an image attachment.\n")
+					}
+				}
+			} else {
+				transcript.WriteString("User: " + m.Content + "\n")
+			}
 		case "assistant":
 			if m.Content != "" {
-				convText.WriteString(fmt.Sprintf("Assistant: %s\n", m.Content))
+				transcript.WriteString("Assistant: " + m.Content + "\n")
 			}
-			if len(m.ToolCalls) > 0 {
-				for _, tc := range m.ToolCalls {
-					convText.WriteString(fmt.Sprintf("Assistant called tool: %s\n", tc.Function.Name))
-				}
+			for _, tc := range m.ToolCalls {
+				args := tc.Function.Arguments
+				args = summaryExcerpt(args, 2000)
+				fmt.Fprintf(&transcript, "Assistant called tool %s with arguments: %s\n", tc.Function.Name, args)
 			}
 		case "tool":
 			content := m.Content
-			if len(content) > 200 {
-				content = content[:200] + "..."
-			}
-			convText.WriteString(fmt.Sprintf("Tool result: %s\n", content))
+			content = summaryExcerpt(content, 2000)
+			transcript.WriteString("Tool result: " + content + "\n")
 		}
 	}
-
-	// Call LLM to generate summary.
-	summaryModel := s.cfg.Summarize.Model
-	if summaryModel == "" {
-		summaryModel = s.cfg.LLM.Model
+	model := s.cfg.Summarize.Model
+	if model == "" {
+		model = s.cfg.LLM.Model
 	}
-
-	summaryClient := llm.NewClient(
-		s.client.APIKey(),
-		s.client.BaseURL(),
-		summaryModel,
-		s.debug,
-		0, // summarization calls don't need a token cap
-	)
-
-	summaryMessages := []llm.Message{
-		{
-			Role: "system",
-			Content: `You are a conversation summarizer. Summarize the following conversation concisely.
-Focus on: key decisions, important information, task progress, and any unresolved items.
-Keep the summary under 300 words. Output ONLY the summary, no preamble.`,
-		},
-		{
-			Role:    "user",
-			Content: fmt.Sprintf("Summarize this conversation:\n\n%s", convText.String()),
-		},
-	}
-
+	client := s.clientFactory(s.client.APIKey(), s.client.BaseURL(), model, s.debug, 1024)
+	input := []llm.Message{{Role: "system", Content: "You summarize conversation history for an assistant. Preserve task goals, decisions, constraints, progress, unresolved questions, and exact identifiers or attachment references needed later. Be concise. Output only the summary."}, {Role: "user", Content: "Summarize this conversation:\n\n" + transcript.String()}}
 	if s.debug {
-		fmt.Printf("  ⟳  %-10s compressing %d messages…\n", "Summarize", len(oldMessages))
+		fmt.Printf("  ⟳  %-10s compressing %d messages…\n", "Summarize", len(old))
 	}
-
-	resp, err := summaryClient.ChatCompletion(ctx, summaryMessages, nil, s.cfg.LLM.Temperature)
+	resp, err := client.ChatCompletion(ctx, input, nil, s.cfg.LLM.Temperature)
 	if err != nil {
 		return messages, fmt.Errorf("summarization failed: %w", err)
 	}
-
-	if len(resp.Choices) == 0 {
+	if resp == nil {
 		return messages, fmt.Errorf("summarization returned empty response")
 	}
-
-	summary := resp.Choices[0].Message.Content
-
-	if s.debug {
-		preview := summary
-		if len(preview) > 120 {
-			preview = preview[:120] + "…"
-		}
-		fmt.Printf("  ⟳  %-10s done: %s\n", "Summarize", preview)
+	if resp != nil {
+		llm.RecordUsage(llm.WithUsageScope(ctx, "summary"), resp.Usage)
 	}
-
-	// Reconstruct message list.
-	var newMessages []llm.Message
-
-	if systemMsg != nil {
-		newMessages = append(newMessages, *systemMsg)
+	if resp == nil || len(resp.Choices) == 0 || strings.TrimSpace(resp.Choices[0].Message.Content) == "" {
+		return messages, fmt.Errorf("summarization returned empty response")
 	}
-
-	// Insert summary as a system message.
-	newMessages = append(newMessages, llm.Message{
-		Role:    "system",
-		Content: fmt.Sprintf("[Previous conversation summary]\n%s", strings.TrimSpace(summary)),
-	})
-
-	if refs := attachmentReferences(oldMessages); len(refs) > 0 {
-		newMessages = append(newMessages, llm.Message{Role: "user", Content: "[Available attachments from earlier messages]\n" + strings.Join(refs, "\n"), ResourceInput: true})
+	summary := strings.TrimSpace(resp.Choices[0].Message.Content)
+	if !utf8.ValidString(summary) {
+		return messages, fmt.Errorf("summarization returned invalid output")
 	}
-
-	// Append recent messages, but filter out any old summaries that might be in recentMessages.
-	for _, m := range recentMessages {
-		if m.Role == "system" && strings.HasPrefix(m.Content, "[Previous conversation summary]") {
+	out := make([]llm.Message, 0, len(messages)-len(old)+2)
+	if system != nil {
+		out = append(out, *system)
+	}
+	out = append(out, llm.Message{Role: "system", Content: previousSummaryPrefix + "\n" + summary, ContextSummary: true})
+	if refs := attachmentReferences(old); len(refs) > 0 {
+		out = append(out, llm.Message{Role: "user", Content: "[Available attachments from earlier messages]\n" + strings.Join(refs, "\n"), ResourceInput: true})
+	}
+	if anchorMsg != nil {
+		out = append(out, *anchorMsg)
+	}
+	for i := cut; i < len(messages); i++ {
+		if anchorMsg != nil && i == anchor {
 			continue
 		}
-		newMessages = append(newMessages, m)
+		if isContextSummary(messages[i]) {
+			continue
+		}
+		out = append(out, messages[i])
 	}
+	return out, nil
+}
 
-	return newMessages, nil
+func summaryExcerpt(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	text = text[:limit]
+	for len(text) > 0 && !utf8.ValidString(text) {
+		text = text[:len(text)-1]
+	}
+	return text + "…"
 }

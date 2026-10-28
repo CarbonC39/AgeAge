@@ -240,6 +240,9 @@ func (r *Router) Route(ctx context.Context, userInput string, availableTools []s
 	routerClient := llm.NewClient(apiKey, baseURL, modelName, r.debug, 0)
 
 	resp, err := routerClient.ChatCompletionJSON(ctx, messages, r.cfg.LLM.Temperature)
+	if resp != nil {
+		llm.RecordUsage(llm.WithUsageScope(ctx, "router"), resp.Usage)
+	}
 	if err != nil {
 		// If a dedicated router model was configured and failed, retry with the base LLM.
 		baseModel, baseKey, baseURL2 := r.cfg.LLM.Model, r.client.APIKey(), r.client.BaseURL()
@@ -249,6 +252,9 @@ func (r *Router) Route(ctx context.Context, userInput string, availableTools []s
 			}
 			fallbackClient := llm.NewClient(baseKey, baseURL2, baseModel, r.debug, 0)
 			resp, err = fallbackClient.ChatCompletionJSON(ctx, messages, r.cfg.LLM.Temperature)
+			if resp != nil {
+				llm.RecordUsage(llm.WithUsageScope(ctx, "router"), resp.Usage)
+			}
 		}
 	}
 	if err != nil {

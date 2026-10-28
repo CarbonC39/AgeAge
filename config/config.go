@@ -158,10 +158,19 @@ func (m *ModelConfig) Resolve(defaultModel, defaultKey, defaultURL string) (stri
 
 // SummarizeConfig holds settings for context summarization.
 type SummarizeConfig struct {
-	Enabled    bool   `toml:"enabled"`
-	Model      string `toml:"model"`       // Model to use for summarization
-	Threshold  int    `toml:"threshold"`   // Number of message pairs before summarizing
-	KeepRecent int    `toml:"keep_recent"` // Number of recent messages to keep intact
+	Enabled          bool   `toml:"enabled"`
+	Model            string `toml:"model"`              // Model to use for summarization
+	Threshold        int    `toml:"threshold"`          // Assistant message count threshold (including tool rounds)
+	KeepRecent       int    `toml:"keep_recent"`        // Number of recent messages to keep intact
+	MaxContextTokens int    `toml:"max_context_tokens"` // Soft context budget that triggers summarization
+}
+
+// ContextTokenBudget returns the configured soft context limit, defaulting to 24000.
+func (c SummarizeConfig) ContextTokenBudget() int {
+	if c.MaxContextTokens <= 0 {
+		return 24000
+	}
+	return c.MaxContextTokens
 }
 
 // HistoryConfig holds settings for in-place tool-turn compression (separate
@@ -392,10 +401,11 @@ func DefaultConfig() *Config {
 			Timeout:   300,
 		},
 		Summarize: SummarizeConfig{
-			Enabled:    false,
-			Model:      "", // inherits base LLM model
-			Threshold:  10,
-			KeepRecent: 4,
+			Enabled:          false,
+			Model:            "", // inherits base LLM model
+			Threshold:        10,
+			KeepRecent:       4,
+			MaxContextTokens: 24000,
 		},
 		History: HistoryConfig{
 			CompressToolTurns: true,

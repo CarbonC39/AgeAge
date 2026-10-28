@@ -205,7 +205,7 @@ User message
 ⑥ Execution loop (up to max_iterations)
     LLM call → tool calls → LLM call → …
     <think> blocks stripped from streamed output
-    Oldest turns compressed in-place to save tokens
+    Budget pressure compacts older tool turns
     finish_task(status, summary) called → save history → return
     [Guard] finish_task(status="success") blocked if any todo is still pending
 ⑦ Post-turn summarization & Evaluator
@@ -219,8 +219,8 @@ User message
 
 | Strategy                 | Effect |
 |--------------------------|--------|
-| **KV cache stability**   | System prompt is byte-identical every turn. Dynamic info (time, todos) is in an ephemeral trailing message — never stored in history. |
-| **In-place compression** | Tool-call turns older than the 2 most recent are collapsed into a one-line narrative message. |
+| **KV cache stability**   | Dynamic time, todos and session notes stay in a trailing context block. Raw history remains unchanged below the soft budget; skills and configured directives can intentionally change the prefix. |
+| **In-place compression** | Under budget pressure, older tool exchanges become compact narratives while at least the latest 2 stay raw. Full-output references remain readable. |
 | **Tool result capping**  | Tool outputs in history are capped at 4 000 runes; the full result is used by the current iteration. |
 | **Conversation summarization** | After a threshold, old pairs are replaced by an LLM-generated summary. |
 | **Router model tiering** | Simple tasks stay on the base model; only complex multi-step tasks escalate to the strong model. The router itself runs on a cheap classifier model. |
@@ -471,3 +471,21 @@ model access, a browser installation, or public network access.
 ## License
 
 [MIT](LICENSE)
+
+
+### Context integrity and cache telemetry
+
+Generated history summaries persist across turns and reloads. Compression checks
+run between complete tool batches, including within long single tasks. The shared
+soft input budget defaults to `summarize.max_context_tokens = 24000`; exact token
+counts depend on the provider. Model summarization remains opt-in via
+`summarize.enabled`.
+
+Long tool outputs are saved in full and surfaced through recoverable references.
+`file_read` supports line ranges and byte pages (`start_byte`, `max_bytes`) for
+large logs and single-line JSON. Session notes use the active session's exact
+path and refresh at each call without changing the stored prompt prefix.
+
+CLI usage includes cache-read tokens and an observed-request hit ratio when the
+provider reports it, labels partial coverage, and shows unavailable telemetry
+explicitly. Run totals include synchronous router, summary and child-agent calls.

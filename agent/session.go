@@ -46,15 +46,16 @@ type SessionInfo struct {
 }
 
 // historyRecord is the on-disk representation of a single llm.Message.
-// System messages are intentionally excluded: they are rebuilt fresh on load.
+// The base system prompt is rebuilt; generated context summaries are persisted.
 type historyRecord struct {
-	Role          string            `json:"role"`
-	Content       string            `json:"content,omitempty"`
-	Parts         []llm.ContentPart `json:"parts,omitempty"`
-	ToolCalls     []llm.ToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID    string            `json:"tool_call_id,omitempty"`
-	InputReply    bool              `json:"input_reply,omitempty"`
-	ResourceInput bool              `json:"resource_input,omitempty"`
+	Role           string            `json:"role"`
+	Content        string            `json:"content,omitempty"`
+	Parts          []llm.ContentPart `json:"parts,omitempty"`
+	ToolCalls      []llm.ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID     string            `json:"tool_call_id,omitempty"`
+	InputReply     bool              `json:"input_reply,omitempty"`
+	ResourceInput  bool              `json:"resource_input,omitempty"`
+	ContextSummary bool              `json:"context_summary,omitempty"`
 }
 
 type sessionMetadata struct {
@@ -616,17 +617,18 @@ func (sm *SessionManager) saveHistoryLocked(id string, msgs []llm.Message) error
 	enc := json.NewEncoder(f)
 	writeErr := error(nil)
 	for _, m := range msgs {
-		if m.Role == "system" {
-			continue // rebuilt on load via buildSystemPrompt
+		if m.Role == "system" && !isContextSummary(m) {
+			continue // only the base prompt is rebuilt on load
 		}
 		rec := historyRecord{
-			Role:          m.Role,
-			Content:       m.Content,
-			Parts:         m.Parts,
-			ToolCalls:     m.ToolCalls,
-			ToolCallID:    m.ToolCallID,
-			InputReply:    m.InputReply,
-			ResourceInput: m.ResourceInput,
+			Role:           m.Role,
+			Content:        m.Content,
+			Parts:          m.Parts,
+			ToolCalls:      m.ToolCalls,
+			ToolCallID:     m.ToolCallID,
+			InputReply:     m.InputReply,
+			ResourceInput:  m.ResourceInput,
+			ContextSummary: isContextSummary(m),
 		}
 		if err := enc.Encode(rec); err != nil {
 			writeErr = err
@@ -649,7 +651,7 @@ func (sm *SessionManager) saveHistoryLocked(id string, msgs []llm.Message) error
 
 // LoadHistory reads history.jsonl for a session and returns the messages.
 // Returns nil (no error) when the file is empty or does not exist.
-// System messages are never stored on disk and are not returned here.
+// Generated context summaries are returned; the base prompt is rebuilt separately.
 func (sm *SessionManager) LoadHistory(id string) ([]llm.Message, error) {
 	lock := sm.SessionLock(id)
 	lock.Lock()
@@ -697,7 +699,7 @@ func (sm *SessionManager) readHistoryFile(id string, protectPermissions bool) ([
 		}
 		var rec historyRecord
 		if json.Unmarshal(line, &rec) == nil {
-			msgs = append(msgs, llm.Message{Role: rec.Role, Content: rec.Content, Parts: rec.Parts, ToolCalls: rec.ToolCalls, ToolCallID: rec.ToolCallID, InputReply: rec.InputReply, ResourceInput: rec.ResourceInput})
+			msgs = append(msgs, llm.Message{Role: rec.Role, Content: rec.Content, Parts: rec.Parts, ToolCalls: rec.ToolCalls, ToolCallID: rec.ToolCallID, InputReply: rec.InputReply, ResourceInput: rec.ResourceInput, ContextSummary: rec.ContextSummary})
 		}
 		if readErr == io.EOF {
 			break

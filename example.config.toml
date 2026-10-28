@@ -105,12 +105,13 @@ throttle_ms = 750             # minimum interval for coalesced progress updates
 [summarize]
 enabled     = false
 model       = ""              # defaults to [llm].model
-threshold   = 10              # compress after this many message pairs
-keep_recent = 4               # keep this many recent pairs verbatim
+threshold   = 10              # summarize after this many assistant messages (including tool rounds)
+keep_recent = 4               # minimum recent messages, expanded to complete tool batches
+max_context_tokens = 24000     # shared soft input budget; estimates include tool schemas
 
 # ── In-place tool-call compression ───────────────────────────────────────────
-# Collapses old tool-call turns into natural-language narrative messages to
-# save tokens. Disable when you want the raw tool-call JSON kept byte-identical
+# Compacts old tool-call turns above max_context_tokens while keeping recent
+# exchanges raw. Disable when you want raw tool-call JSON kept byte-identical
 # across turns (e.g. to maximise KV-cache hits with a caching provider).
 [history]
 compress_tool_turns = true

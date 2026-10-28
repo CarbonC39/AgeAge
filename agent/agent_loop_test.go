@@ -307,6 +307,7 @@ func TestAgentRunCompressesOlderToolTurns(t *testing.T) {
 	ag := newLoopTestAgent(t, client, capture)
 	ag.cfg.History.CompressToolTurns = true
 	ag.cfg.History.KeepRecentTurns = 1
+	ag.cfg.Summarize.MaxContextTokens = 1 // force budget pressure in this compression test
 
 	if result, err := ag.Run(context.Background(), "compress", nil); err != nil || result != "done" {
 		t.Fatalf("Run = (%q, %v)", result, err)

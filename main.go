@@ -350,11 +350,12 @@ func buildInitConfig(
 		p("enabled     = false\n")
 	}
 	p("# model     = \"\"  # defaults to [llm].model; use a cheaper model to save cost\n")
-	p("threshold   = 10  # compress after this many message pairs\n")
-	p("keep_recent = 4   # keep N most recent messages intact after compression\n\n")
+	p("threshold   = 10  # summarize after this many assistant messages, including tool rounds\n")
+	p("keep_recent = 4   # minimum recent messages; preserve complete tool batches\n")
+	p("max_context_tokens = 24000  # shared soft input budget for compaction and summaries\n\n")
 
 	p("[history]\n")
-	p("# In-place compression: collapses old tool-call turns into narrative text.\n")
+	p("# In-place compression: compacts older tool calls only above the soft input budget.\n")
 	p("# Disable to keep raw tool-call JSON byte-identical across turns (KV-cache hits).\n")
 	if keepRawToolCalls {
 		p("compress_tool_turns = false  # keep raw tool-call JSON for KV-cache stability\n")

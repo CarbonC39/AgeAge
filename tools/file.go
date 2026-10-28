@@ -30,7 +30,8 @@ func (t *FileReadTool) Name() string { return "file_read" }
 func (t *FileReadTool) Description() string {
 	return "Read the contents of a file or attachment reference, including images and documents, on demand. " +
 		"Use start_line and end_line to read a specific range (1-based, inclusive). " +
-		"Returns at most 500 lines per call; use start_line to page through larger files."
+		"Returns at most 500 lines per call; use start_line to page through larger files. " +
+		"For large single-line text files, use start_byte and max_bytes instead; byte ranges cannot be combined with line ranges."
 }
 
 func (t *FileReadTool) Parameters() map[string]any {
@@ -49,6 +50,17 @@ func (t *FileReadTool) Parameters() map[string]any {
 				"type":        "integer",
 				"description": "Last line to return (1-based, inclusive). Defaults to start_line + 499.",
 			},
+			"start_byte": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"description": "First byte offset to return. Presence selects byte mode, including offset 0; mutually exclusive with nonzero start_line/end_line.",
+			},
+			"max_bytes": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     fileReadMaxBytes,
+				"description": "Maximum bytes to return in byte mode; defaults to 16384 and cannot exceed 65536. Setting this alone reads from byte 0.",
+			},
 		},
 		"required": []string{"path"},
 	}
@@ -66,6 +78,8 @@ func (t *FileReadTool) ExecuteResult(ctx context.Context, args json.RawMessage) 
 		Path      string `json:"path"`
 		StartLine int    `json:"start_line"`
 		EndLine   int    `json:"end_line"`
+		StartByte *int64 `json:"start_byte"`
+		MaxBytes  *int   `json:"max_bytes"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return Result{}, fmt.Errorf("invalid arguments: %w", err)
@@ -73,8 +87,32 @@ func (t *FileReadTool) ExecuteResult(ctx context.Context, args json.RawMessage) 
 	if params.StartLine > 0 && params.EndLine > 0 && params.EndLine < params.StartLine {
 		return Result{}, fmt.Errorf("invalid arguments: end_line must be greater than or equal to start_line")
 	}
+	byteMode := params.StartByte != nil || params.MaxBytes != nil
+	if byteMode && (params.StartLine != 0 || params.EndLine != 0) {
+		return Result{}, fmt.Errorf("invalid arguments: byte ranges cannot be combined with start_line or end_line")
+	}
+	byteStart, byteMax := int64(0), defaultFileReadMaxBytes
+	if params.StartByte != nil {
+		byteStart = *params.StartByte
+		if byteStart < 0 {
+			return Result{}, fmt.Errorf("invalid arguments: start_byte must be non-negative")
+		}
+	}
+	if params.MaxBytes != nil {
+		byteMax = *params.MaxBytes
+		if byteMax <= 0 {
+			return Result{}, fmt.Errorf("invalid arguments: max_bytes must be greater than zero")
+		}
+		if byteMax > fileReadMaxBytes {
+			return Result{}, fmt.Errorf("invalid arguments: max_bytes cannot exceed %d", fileReadMaxBytes)
+		}
+	}
 	if t.ResourceReader != nil {
-		result, handled, err := t.ResourceReader(ctx, params.Path, params.StartLine, params.EndLine)
+		resourceCtx := ctx
+		if byteMode {
+			resourceCtx = WithFileByteRange(ctx, byteStart, byteMax)
+		}
+		result, handled, err := t.ResourceReader(resourceCtx, params.Path, params.StartLine, params.EndLine)
 		if err != nil {
 			return Result{}, err
 		}
@@ -82,8 +120,31 @@ func (t *FileReadTool) ExecuteResult(ctx context.Context, args json.RawMessage) 
 			return result, nil
 		}
 	}
+	if byteMode {
+		text, err := t.executeByteRange(ctx, params.Path, byteStart, byteMax)
+		return Result{Text: text}, err
+	}
 	text, err := t.executeText(params.Path, params.StartLine, params.EndLine)
 	return Result{Text: text}, err
+}
+
+func (t *FileReadTool) executeByteRange(ctx context.Context, requestedPath string, start int64, max int) (string, error) {
+	path, err := t.Security.CheckPath(requestedPath)
+	if err != nil {
+		return "", fmt.Errorf("access denied: %s", err)
+	}
+	f, err := os.Open(path)
+	if err == nil {
+		defer f.Close()
+		return ReadTextByteRange(ctx, f, start, max)
+	}
+	// Embedded docs are small and not available as seekable files.
+	if t.DocsDir != "" && filepath.Clean(filepath.Dir(path)) == filepath.Clean(t.DocsDir) {
+		if content, ok := agentdocs.Read(filepath.Base(path)); ok {
+			return ReadTextByteRange(ctx, bytes.NewReader([]byte(content)), start, max)
+		}
+	}
+	return "", fmt.Errorf("failed to read file: %w", err)
 }
 
 func (t *FileReadTool) executeText(requestedPath string, startLine, endLine int) (string, error) {

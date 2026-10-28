@@ -145,3 +145,15 @@ When returning multiple independent tool calls (e.g., several `file_read` calls)
 group them in a single response — the framework runs them in parallel when
 `max_parallel_tools > 1`, saving latency. Sequential dependent calls must be in
 separate responses.
+
+
+## Reading attachments
+
+Uploaded files appear as metadata plus an `attachment:att-…` reference. Uploading
+has not read the contents. Decide whether the file is relevant, then call
+`file_read(path="attachment:att-…")` to read it. Text supports `start_line` and
+`end_line`; documents use the user's configured converters; images become vision
+content after the tool-result batch. Pass a reference in a delegated task when
+a child needs the file. Framework-generated resource messages are tool results,
+not new user requests. Unsupported formats or disabled vision without a converter
+are reported by `file_read`.

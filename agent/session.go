@@ -48,12 +48,13 @@ type SessionInfo struct {
 // historyRecord is the on-disk representation of a single llm.Message.
 // System messages are intentionally excluded: they are rebuilt fresh on load.
 type historyRecord struct {
-	Role       string            `json:"role"`
-	Content    string            `json:"content,omitempty"`
-	Parts      []llm.ContentPart `json:"parts,omitempty"`
-	ToolCalls  []llm.ToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID string            `json:"tool_call_id,omitempty"`
-	InputReply bool              `json:"input_reply,omitempty"`
+	Role          string            `json:"role"`
+	Content       string            `json:"content,omitempty"`
+	Parts         []llm.ContentPart `json:"parts,omitempty"`
+	ToolCalls     []llm.ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID    string            `json:"tool_call_id,omitempty"`
+	InputReply    bool              `json:"input_reply,omitempty"`
+	ResourceInput bool              `json:"resource_input,omitempty"`
 }
 
 type sessionMetadata struct {
@@ -417,17 +418,17 @@ func (sm *SessionManager) List() ([]SessionInfo, error) {
 		if msgs, err := sm.loadHistorySnapshot(id); err == nil {
 			for _, m := range msgs {
 				if m.Role == "user" {
-					if !m.InputReply {
+					if !m.InputReply && !m.ResourceInput {
 						turns++
 					}
-					if m.InputReply {
+					if m.InputReply || m.ResourceInput {
 						continue
 					}
 					// Keep updating so we end up with the LAST user message.
 					t := m.Content
 					if strings.TrimSpace(t) == "" {
 						t = m.TextContent()
-						if strings.HasPrefix(t, "[File ") {
+						if strings.HasPrefix(t, "[File ") || strings.HasPrefix(t, "[Attachment ") {
 							t = "[File attachment]"
 						}
 					}
@@ -619,12 +620,13 @@ func (sm *SessionManager) saveHistoryLocked(id string, msgs []llm.Message) error
 			continue // rebuilt on load via buildSystemPrompt
 		}
 		rec := historyRecord{
-			Role:       m.Role,
-			Content:    m.Content,
-			Parts:      m.Parts,
-			ToolCalls:  m.ToolCalls,
-			ToolCallID: m.ToolCallID,
-			InputReply: m.InputReply,
+			Role:          m.Role,
+			Content:       m.Content,
+			Parts:         m.Parts,
+			ToolCalls:     m.ToolCalls,
+			ToolCallID:    m.ToolCallID,
+			InputReply:    m.InputReply,
+			ResourceInput: m.ResourceInput,
 		}
 		if err := enc.Encode(rec); err != nil {
 			writeErr = err
@@ -695,7 +697,7 @@ func (sm *SessionManager) readHistoryFile(id string, protectPermissions bool) ([
 		}
 		var rec historyRecord
 		if json.Unmarshal(line, &rec) == nil {
-			msgs = append(msgs, llm.Message{Role: rec.Role, Content: rec.Content, Parts: rec.Parts, ToolCalls: rec.ToolCalls, ToolCallID: rec.ToolCallID, InputReply: rec.InputReply})
+			msgs = append(msgs, llm.Message{Role: rec.Role, Content: rec.Content, Parts: rec.Parts, ToolCalls: rec.ToolCalls, ToolCallID: rec.ToolCallID, InputReply: rec.InputReply, ResourceInput: rec.ResourceInput})
 		}
 		if readErr == io.EOF {
 			break

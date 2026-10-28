@@ -70,7 +70,7 @@ func (c *Conversation) ToolHistory() []ToolRecord {
 
 	lastUserIdx := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "user" {
+		if msgs[i].Role == "user" && !msgs[i].InputReply && !msgs[i].ResourceInput {
 			lastUserIdx = i
 			break
 		}

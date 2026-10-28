@@ -56,17 +56,29 @@ messages.
 
 ## Inputs and notifications
 
-Attachments keep the existing shared normalization, staging, conversion,
-Vision, byte-limit, warning and GC pipeline. The incoming target supplies routing
-and sender context. Pending `ask_user` answers are scoped to the target, session,
-sender and request ID before the chat/run lock is acquired. Their multimodal
-parts are appended after the complete tool-response batch in the same run.
+Attachments share a bounded download and staging pipeline. Uploads contribute
+metadata and persistent `attachment:att-…` references, never eager image parts or
+extracted document text. The agent chooses whether to call `file_read`. That tool
+uses configured converters for documents and emits structured image results for
+vision-capable models. Resource content is appended only after the whole tool
+response batch and is marked locally as `ResourceInput`, excluding it from
+external turn counts, previews and retry/undo boundaries. Original files and
+references survive subsequent reads, history persistence and summarization.
+
+The incoming target supplies routing and sender context. Pending `ask_user`
+answers are scoped to the target, session, sender and request ID before the
+chat/run lock is acquired; attachment answers carry references like other inputs.
 Session commands remain commands while a question is waiting.
+
+Matrix admits same-conversation events in timeline order without serializing the
+whole agent run. A group text event explicitly mentioning the bot authorizes
+follow-up attachments for 15 seconds from the same sender in the same room and
+thread. Thread uploads retain their existing routing behavior.
 
 Each session has one active run. New conversation inputs enter that run's ordered
 inbox instead of waiting for the chat lock to start another turn. Text and
 attachments use the same normalized `UserInput` path. Attachment preparation
-reserves its place before conversion, so slower downloads cannot reorder inputs
+reserves its place before downloading, so slower downloads cannot reorder inputs
 or race with final history persistence and temporary-file cleanup.
 
 Stop and abort controls cancel the active run immediately. Scoped confirmation

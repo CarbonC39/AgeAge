@@ -115,8 +115,8 @@ Each conversation lives in a session under `.ageage/sessions/`. Session history 
 
 ### File attachments
 
-Attach files inline with `@path`; images are sent as vision parts, documents
-are converted to text via the configured converters:
+Attach files inline with `@path`. Uploads provide metadata and a stable reference;
+the agent decides when to call `file_read` to view an image or parse a document:
 
 ```
 You ▸ Summarise @report.pdf and check @screenshot.png for issues
@@ -295,38 +295,40 @@ You ▸ Summarise @report.pdf and check @screenshot.png for issues
 
 **Matrix, Telegram, Discord** — send files with or without a caption. Matrix
 `m.image` and `m.file`, Telegram photos and documents, and Discord attachments
-use the same runtime pipeline as CLI files. Photos use the highest resolution
-Telegram variant; thumbnails are ignored. Captions and all accepted files form
-one user turn, preserving each channel's allowlist, mentions, and thread routing.
+use the same staging pipeline as CLI files. Uploads supply filename, MIME, size
+and an opaque `attachment:att-…` reference; file contents are not injected into
+the model automatically. The agent chooses whether and when to use `file_read`
+with that reference. A reference may also be passed in a delegated task.
+
+Matrix preserves admission order for separate text and attachment events without
+waiting for the active run to finish. In group rooms, an explicit bot mention in
+a text message allows follow-up attachments from the same sender in the same
+conversation for 15 seconds. Existing thread routing remains supported.
 
 `multimodal.max_attachment_bytes` limits each CLI/IM file to 10 MiB by default;
 `multimodal.max_turn_attachment_bytes` limits the total successfully downloaded
-bytes in a turn to 40 MiB by default. For example, two 6 MiB documents fit under
-both defaults. At most 16 files are processed per turn. Metadata is checked before
-opening streams; bodies are streamed into private staging files with hard byte
-limits. Filenames are cleaned and content is sniffed before constructing image
-parts. Text and converter output are capped at 512 KiB per file. Converters run
-for at most 60 seconds. During execution their output file is checked every
-10 ms; exceeding the 1 MiB hard limit terminates the process and reports an error.
-Model-facing output reads remain capped at 512 KiB. Staged files and converter
-results share the session's temporary-file GC.
+bytes in one input to 40 MiB by default. At most 16 files are accepted per input.
+Bodies are streamed into private files under the config directory's
+`data/tmp/staged/`; original files remain available while history references them.
+References are retained through history summarization and can be restored after
+restart. Clearing history reclaims managed originals.
 
-Download failures, size violations, disabled Vision without a usable converter,
-and unsupported formats produce warnings in both the reply and model context;
-other files in the message continue. Matrix audio/video and encrypted attachments
-retain metadata and report that they are unsupported.
+`file_read` reads text by line (up to 500 lines per call), parses documents with
+the existing `[multimodal.converters]` settings, or returns images as vision parts
+when `multimodal.vision = true`. Parsed document text is capped at 512 KiB and
+cached by content and converter settings. Converters run for at most 60 seconds;
+an output file exceeding the 1 MiB hard limit terminates conversion. Images with
+vision disabled can use a configured text converter; otherwise reading reports
+an explicit error. Upload/download failures are reported immediately, while
+unsupported formats and conversion failures are reported when the agent reads.
+Matrix audio/video and encrypted attachments remain unsupported.
 
-The runtime returns a normalized `agent.UserInput` with no open download streams.
-`Agent.RunInput` consumes it; normalization is independent of scheduling so a
-future active-run inbox can reuse it.
-
-When `ask_user` is waiting, a text or attachment answer from its scoped owner
-resumes the current run before taking the chat lock. Image parts enter the next
-model request after the complete batch of tool responses. Router classifiers
-receive text summaries of attached images, so screenshot-only turns remain
-visible even when the classifier uses a text-only model.
-
-Images are sent as `image_url` parts when `multimodal.vision = true`; non-image documents are converted to text via configurable converter commands (`pdftotext`, `libreoffice`, etc.).
+The runtime returns a normalized `agent.UserInput` without open download streams.
+New turns, active-run steering, and scoped `ask_user` answers all carry the same
+attachment references. A successful image read appends a framework-generated
+multimodal message after the entire tool-result batch, preserving provider message
+ordering. These resource messages do not count as external user turns. The MCP
+server also preserves image results as native MCP image content.
 
 ---
 

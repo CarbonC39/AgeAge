@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"io"
@@ -21,11 +22,15 @@ func attachmentFromBytes(name, mime string, data []byte) attachment.Attachment {
 	}}
 }
 
+func normalizeForRead(ctx context.Context, text string, attachments []attachment.Attachment, cfg *config.Config, mgr *TmpManager) UserInput {
+	return prepareUserInput(ctx, text, attachments, cfg, mgr, false)
+}
+
 func TestNormalizeUserInputTextAndMultipleAttachments(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Multimodal.Vision = false
 	mgr := newTmpManager(t.TempDir())
-	in := NormalizeUserInput(context.Background(), "hello", []attachment.Attachment{
+	in := normalizeForRead(context.Background(), "hello", []attachment.Attachment{
 		attachmentFromBytes("one.txt", "text/plain", []byte("first")),
 		attachmentFromBytes("two.txt", "text/plain", []byte("second")),
 	}, cfg, mgr)
@@ -42,17 +47,17 @@ func TestNormalizeUserInputTextAndMultipleAttachments(t *testing.T) {
 	if len(in.Warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", in.Warnings)
 	}
-	plain := NormalizeUserInput(context.Background(), "just text", nil, cfg, mgr)
+	plain := normalizeForRead(context.Background(), "just text", nil, cfg, mgr)
 	if plain.Text != "just text" || len(plain.Parts) != 0 {
 		t.Fatalf("plain input = %#v", plain)
 	}
 }
 
-func TestNormalizeUserInputWithoutTmpManagerHasNoDanglingPath(t *testing.T) {
+func TestNormalizeUserInputWithoutTmpManagerWarns(t *testing.T) {
 	cfg := config.DefaultConfig()
 	in := NormalizeUserInput(context.Background(), "caption", []attachment.Attachment{attachmentFromBytes("note.txt", "text/plain", []byte("content survives"))}, cfg, nil)
-	if len(in.Warnings) != 0 || !strings.Contains(strings.Join(texts(in.Parts), " "), "content survives") {
-		t.Fatalf("nil manager input failed: parts=%#v warnings=%v", in.Parts, in.Warnings)
+	if len(in.Warnings) == 0 || !strings.Contains(strings.Join(in.Warnings, " "), "storage is unavailable") {
+		t.Fatalf("nil manager should warn: parts=%#v warnings=%v", in.Parts, in.Warnings)
 	}
 	joined := strings.Join(texts(in.Parts), " ")
 	if strings.Contains(joined, "staged at:") || strings.Contains(joined, "[tmp:") {
@@ -65,7 +70,7 @@ func TestNormalizeUserInputVisionSniffsPNGAndDisabledVisionWarns(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\n" + "minimal-png-payload")
 	a := attachmentFromBytes("photo.bin", "application/octet-stream", png)
 	cfg := config.DefaultConfig()
-	in := NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	in := normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 	if len(in.Parts) != 1 || in.Parts[0].Type != "image_url" || in.Parts[0].ImageURL == nil {
 		t.Fatalf("PNG not recognized as image: %#v; warnings %v", in.Parts, in.Warnings)
 	}
@@ -78,7 +83,7 @@ func TestNormalizeUserInputVisionSniffsPNGAndDisabledVisionWarns(t *testing.T) {
 	}
 
 	cfg.Multimodal.Vision = false
-	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	in = normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 	if len(in.Warnings) == 0 {
 		t.Fatal("vision-disabled image should produce a warning")
 	}
@@ -92,13 +97,13 @@ func TestNormalizeUserInputConverterAndOutputLimit(t *testing.T) {
 	cfg.Multimodal.Vision = false
 	cfg.Multimodal.Converters = []config.ConverterConfig{{Extensions: []string{"docx"}, Command: os.Args[0] + " -test.run=TestAttachmentConverterHelper -- {input} {output}"}}
 	a := attachmentFromBytes("report.docx", "application/octet-stream", []byte("source"))
-	in := NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	in := normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 	if len(in.Parts) == 0 || !strings.Contains(in.Parts[0].Text, "converted-text") {
 		t.Fatalf("converter output absent: %#v, warnings=%v", in.Parts, in.Warnings)
 	}
 
 	cfg.Multimodal.Converters[0].Command = os.Args[0] + " -test.run=TestAttachmentConverterLargeHelper -- {input} {output}"
-	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	in = normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 	if len(in.Warnings) == 0 {
 		t.Fatal("truncated converter output should be accompanied by a warning")
 	}
@@ -115,7 +120,7 @@ func TestNormalizeUserInputConverterByMIMEWithoutExtension(t *testing.T) {
 	}
 	pdf := []byte("%PDF-1.4\nmock pdf payload")
 	for _, name := range []string{"report", "report.bin"} {
-		in := NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes(name, "application/octet-stream", pdf)}, cfg, newTmpManager(t.TempDir()))
+		in := normalizeForRead(context.Background(), "", []attachment.Attachment{attachmentFromBytes(name, "application/octet-stream", pdf)}, cfg, newTmpManager(t.TempDir()))
 		joined := strings.Join(texts(in.Parts), " ")
 		if !strings.Contains(joined, "converted-text") || strings.Contains(strings.Join(in.Warnings, " "), "unsupported binary format") {
 			t.Fatalf("PDF named %q was not converted based on sniffed MIME: parts=%#v warnings=%v", name, in.Parts, in.Warnings)
@@ -126,7 +131,7 @@ func TestNormalizeUserInputConverterByMIMEWithoutExtension(t *testing.T) {
 	// image converter even when neither filename extension nor MIME is useful.
 	cfg.Multimodal.Vision = false
 	png := []byte("\x89PNG\r\n\x1a\nmock png payload")
-	in := NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes("image", "application/octet-stream", png)}, cfg, newTmpManager(t.TempDir()))
+	in := normalizeForRead(context.Background(), "", []attachment.Attachment{attachmentFromBytes("image", "application/octet-stream", png)}, cfg, newTmpManager(t.TempDir()))
 	if !strings.Contains(strings.Join(texts(in.Parts), " "), "converted-text") {
 		t.Fatalf("extensionless PNG did not use png converter: parts=%#v warnings=%v", in.Parts, in.Warnings)
 	}
@@ -256,7 +261,7 @@ func TestNormalizeUserInputTotalBudgetAndOverrunDoesNotBlockLaterFile(t *testing
 	if closed != 1 || read > 6 {
 		t.Fatalf("over-limit stream was not bounded and closed: read=%d closed=%d", read, closed)
 	}
-	if !strings.Contains(strings.Join(texts(in.Parts), " "), "ok") {
+	if !strings.Contains(strings.Join(texts(in.Parts), " "), `"good.txt"`) {
 		t.Fatalf("valid later attachment lost after overflow: %#v warnings=%v", in.Parts, in.Warnings)
 	}
 }
@@ -270,14 +275,15 @@ func TestNormalizeUserInputSameNamesAndMisleadingImageClaims(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("same-name attachments overwrote staging: entries=%d err=%v", len(entries), err)
 	}
-	if !strings.Contains(strings.Join(texts(in.Parts), " "), "one") || !strings.Contains(strings.Join(texts(in.Parts), " "), "two") {
+	joined := strings.Join(texts(in.Parts), " ")
+	if !strings.Contains(joined, `"same.txt"`) {
 		t.Fatalf("same-name content missing: %#v", in.Parts)
 	}
 
 	// Neither an image suffix nor an image MIME declaration makes arbitrary
 	// binary bytes safe to send to Vision.
 	fake := attachmentFromBytes("fake.png", "image/png", []byte{0, 1, 2, 3, 0xff, 0x10})
-	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{fake}, cfg, newTmpManager(t.TempDir()))
+	in = normalizeForRead(context.Background(), "", []attachment.Attachment{fake}, cfg, newTmpManager(t.TempDir()))
 	for _, p := range in.Parts {
 		if p.Type == "image_url" {
 			t.Fatalf("unverified image was sent to vision: %#v", p)
@@ -292,13 +298,13 @@ func TestNormalizeUserInputConverterStdoutAndFailureFallback(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Multimodal.Converters = []config.ConverterConfig{{Extensions: []string{"docx"}, Command: os.Args[0] + " -test.run=TestAttachmentConverterStdoutHelper"}}
 	a := attachmentFromBytes("x.docx", "", []byte("source"))
-	in := NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	in := normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 	if !strings.Contains(strings.Join(texts(in.Parts), " "), "stdout-converted") {
 		t.Fatalf("stdout fallback missing: %#v warnings=%v", in.Parts, in.Warnings)
 	}
 
 	cfg.Multimodal.Converters[0].Command = os.Args[0] + " -test.run=TestAttachmentConverterFailureHelper"
-	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	in = normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 	if len(in.Warnings) == 0 || !strings.Contains(strings.Join(in.Warnings, " "), "conversion failed") {
 		t.Fatalf("failed converter must warn: %v", in.Warnings)
 	}
@@ -342,7 +348,7 @@ func TestNormalizeUserInputSanitizesSuccessfulTraversalFilename(t *testing.T) {
 	workspace := t.TempDir()
 	mgr := newTmpManager(workspace)
 	in := NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes("../../escape\\secret.txt", "text/plain", []byte("survived"))}, cfg, mgr)
-	if len(in.Warnings) != 0 || !strings.Contains(strings.Join(texts(in.Parts), " "), "survived") {
+	if len(in.Warnings) != 0 || !strings.Contains(strings.Join(texts(in.Parts), " "), `Attachment "secret.txt"`) {
 		t.Fatalf("successful traversal-named attachment failed: parts=%#v warnings=%v", in.Parts, in.Warnings)
 	}
 	for _, p := range in.Parts {
@@ -384,8 +390,8 @@ func TestNormalizeUserInputSanitizesSuccessfulTraversalFilename(t *testing.T) {
 			defer wg.Done()
 			got := NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes("same.txt", "text/plain", []byte("same"))}, cfg, mgr)
 			for _, part := range got.Parts {
-				if strings.Contains(part.Text, "staged at: ") {
-					path := strings.SplitN(strings.SplitN(part.Text, "staged at: ", 2)[1], "]", 2)[0]
+				if i := strings.Index(part.Text, "ref: attachment:"); i >= 0 {
+					path := strings.TrimSpace(strings.SplitN(part.Text[i+5:], ";", 2)[0])
 					paths <- path
 				}
 			}
@@ -410,7 +416,7 @@ func TestNormalizeUserInputCapsConverterOutputAndContinues(t *testing.T) {
 	cfg.Multimodal.Vision = false
 	cfg.Multimodal.Converters = []config.ConverterConfig{{Extensions: []string{"docx"}, Command: os.Args[0] + " -test.run=TestAttachmentConverterHugeStdoutHelper"}}
 	attachments := []attachment.Attachment{attachmentFromBytes("noisy.docx", "", []byte("source")), attachmentFromBytes("later.txt", "text/plain", []byte("later-file-survived"))}
-	in := NormalizeUserInput(context.Background(), "", attachments, cfg, newTmpManager(t.TempDir()))
+	in := normalizeForRead(context.Background(), "", attachments, cfg, newTmpManager(t.TempDir()))
 	if !strings.Contains(strings.Join(in.Warnings, " "), "truncated at 512 KiB") {
 		t.Fatalf("expected converter truncation warning: %v", in.Warnings)
 	}
@@ -422,7 +428,7 @@ func TestNormalizeUserInputCapsConverterOutputAndContinues(t *testing.T) {
 	}
 
 	cfg.Multimodal.Converters[0].Command = os.Args[0] + " -test.run=TestAttachmentConverterHugeFileHelper -- {output}"
-	in = NormalizeUserInput(context.Background(), "", attachments, cfg, newTmpManager(t.TempDir()))
+	in = normalizeForRead(context.Background(), "", attachments, cfg, newTmpManager(t.TempDir()))
 	warnings := strings.Join(in.Warnings, " ")
 	if !strings.Contains(warnings, "hard limit") {
 		t.Fatalf("large converter output should exceed hard limit: %v", in.Warnings)
@@ -464,13 +470,18 @@ func TestTmpManagerGCAndClearAllReclaimAttachmentFiles(t *testing.T) {
 	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes("retain.txt", "text/plain", []byte("retained"))}, cfg, mgr)
 	var stagedPath string
 	for _, p := range in.Parts {
-		if strings.Contains(p.Text, "staged at: ") {
-			stagedPath = strings.SplitN(strings.SplitN(p.Text, "staged at: ", 2)[1], "]", 2)[0]
+		if i := strings.Index(p.Text, "ref: attachment:"); i >= 0 {
+			stagedPath = strings.TrimSpace(strings.SplitN(p.Text[i+5:], "]", 2)[0])
 		}
 	}
 	if stagedPath == "" {
-		t.Fatalf("staged path not referenced in parts: %#v", in.Parts)
+		t.Fatalf("staged reference not present in parts: %#v", in.Parts)
 	}
+	resolved, err := mgr.resolveReference(stagedPath)
+	if err != nil {
+		t.Fatalf("resolve staged ref: %v", err)
+	}
+	stagedPath = resolved
 	mgr.GC([]llm.Message{{Role: "user", Parts: in.Parts}})
 	if _, err := os.Stat(stagedPath); err != nil {
 		t.Fatalf("GC removed referenced staging: %v", err)
@@ -480,45 +491,45 @@ func TestTmpManagerGCAndClearAllReclaimAttachmentFiles(t *testing.T) {
 		t.Fatalf("GC retained released staging: %v", err)
 	}
 
-	// Converter output is a managed file retained while referenced in history.
-	cfg.Multimodal.Converters = []config.ConverterConfig{{Extensions: []string{"docx"}, Command: os.Args[0] + " -test.run=TestAttachmentConverterHelper -- {input} {output}"}}
-	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes("keep.docx", "", []byte("x"))}, cfg, mgr)
-	managed := filepath.Join(mgr.dir, "missing")
-	files, _ := filepath.Glob(filepath.Join(mgr.dir, "att-*.md"))
-	if len(files) == 0 {
-		t.Fatalf("converter produced no managed file: %#v warnings=%v", in.Parts, in.Warnings)
-	}
-	managed = files[0]
-	mgr.GC(nil)
-	if _, err := os.Stat(managed); !os.IsNotExist(err) {
-		t.Fatalf("GC retained unreferenced converter result: %v", err)
-	}
-	in = NormalizeUserInput(context.Background(), "", []attachment.Attachment{attachmentFromBytes("again.docx", "", []byte("x"))}, cfg, mgr)
-	files, _ = filepath.Glob(filepath.Join(mgr.dir, "att-*.md"))
-	if len(files) == 0 {
-		t.Fatal("converter produced no file before ClearAll")
-	}
+	// A staged attachment remains managed until the history references are cleared.
 	mgr.ClearAll()
-	for _, f := range files {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Fatalf("ClearAll retained %s: %v", f, err)
-		}
+	if _, err := os.Stat(stagedPath); !os.IsNotExist(err) {
+		t.Fatalf("ClearAll retained %s: %v", stagedPath, err)
 	}
-	_ = in
 }
 
 func TestParseCLIInputStillProcessesAtFiles(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "note.txt")
-	if err := os.WriteFile(p, []byte("cli-file-content"), 0600); err != nil {
+	original := []byte("cli-file-content")
+	if err := os.WriteFile(p, original, 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.DefaultConfig()
-	text, parts, warnings := ParseCLIInput("please @"+p, cfg, newTmpManager(t.TempDir()))
-	if text != "please" || len(warnings) != 0 || len(parts) < 2 {
+	mgr := newTmpManager(t.TempDir())
+	text, parts, warnings := ParseCLIInput("please @"+p, cfg, mgr)
+	if text != "please" || len(warnings) != 0 || len(parts) != 2 || parts[0].Text != "please" {
 		t.Fatalf("CLI parse regression: text=%q parts=%#v warnings=%v", text, parts, warnings)
 	}
-	if !strings.Contains(strings.Join(texts(parts), " "), "cli-file-content") {
-		t.Fatalf("file content missing: %#v", parts)
+	if !strings.Contains(parts[1].Text, `"note.txt"`) || !strings.Contains(parts[1].Text, "ref: attachment:att-") || !strings.Contains(parts[1].Text, "Use file_read with this reference") {
+		t.Fatalf("lazy CLI attachment reference missing: %#v", parts)
+	}
+	refStart := strings.Index(parts[1].Text, "ref: ") + len("ref: ")
+	refEnd := strings.IndexAny(parts[1].Text[refStart:], "]\n ")
+	if refStart < len("ref: ") || refEnd < 0 {
+		t.Fatalf("could not parse staged attachment reference: %#v", parts[0])
+	}
+	ref := parts[1].Text[refStart : refStart+refEnd]
+	stagedPath, err := mgr.resolveReference(ref)
+	if err != nil {
+		t.Fatalf("resolve staged CLI attachment: %v", err)
+	}
+	staged, err := os.ReadFile(stagedPath)
+	if err != nil || !bytes.Equal(staged, original) {
+		t.Fatalf("staged CLI source mismatch: err=%v data=%q", err, staged)
+	}
+	unchanged, err := os.ReadFile(p)
+	if err != nil || !bytes.Equal(unchanged, original) {
+		t.Fatalf("source CLI file changed: err=%v data=%q", err, unchanged)
 	}
 }

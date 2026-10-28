@@ -59,7 +59,12 @@ func TestCLIAskUserRouteKeepsImageAttachment(t *testing.T) {
 	if got := classifyCLIActiveInput(text, manager.HasPendingScope(scope), false); got != cliInputAskUser {
 		t.Fatalf("route = %v, want ask_user", got)
 	}
-	cleanText, parts, warnings := agent.ParseCLIInput(text, config.DefaultConfig(), nil)
+	cfg := config.DefaultConfig()
+	cfg.Workspace = t.TempDir()
+	cfg.WorkDir = cfg.Workspace
+	ag := agent.NewAgent(cfg, nil, nil, nil, nil, false)
+	defer ag.TmpManager().ClearAll()
+	cleanText, parts, warnings := agent.ParseCLIInput(text, cfg, ag.TmpManager())
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected attachment warnings: %v", warnings)
 	}
@@ -69,7 +74,7 @@ func TestCLIAskUserRouteKeepsImageAttachment(t *testing.T) {
 	got := <-answer
 	hasImage := false
 	for _, part := range got.Parts {
-		if part.Type == "image_url" && part.ImageURL != nil {
+		if part.Type == "text" && strings.Contains(part.Text, `Attachment "answer.png"`) && strings.Contains(part.Text, "attachment:att-") && !strings.Contains(part.Text, "base64,") {
 			hasImage = true
 		}
 	}

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -209,16 +208,15 @@ func TestIMRuntimeAttachmentAnswersPendingAskAndSessionCommandsStayResponsive(t 
 	case <-time.After(5 * time.Second):
 		t.Fatal("agent run did not complete")
 	}
-	if !bytes.Contains(captured["messages"], []byte(base64.StdEncoding.EncodeToString(image))) {
-		t.Fatal("follow-up LLM request did not contain the screenshot")
+	if bytes.Contains(captured["messages"], []byte("data:image/png;base64,")) || bytes.Contains(captured["messages"], []byte("image_url")) {
+		t.Fatal("follow-up LLM request eagerly embedded screenshot bytes")
+	}
+	if !bytes.Contains(captured["messages"], []byte("ref: attachment:att-")) || !bytes.Contains(captured["messages"], []byte("Use file_read with this reference")) {
+		t.Fatal("follow-up LLM request did not contain a lazy screenshot reference")
 	}
 	if !bytes.Contains(captured["messages"], []byte("Here is the error screen")) {
 		t.Fatal("follow-up LLM request lost the attachment caption")
 	}
-	if got := bytes.Count(captured["messages"], []byte("data:image/png;base64,")); got != 1 {
-		t.Fatalf("follow-up request has %d screenshot image parts, want one", got)
-	}
-
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	if len(ch.sends) != 1 || !strings.Contains(ch.sends[0], "Screenshot received") {
@@ -344,11 +342,11 @@ func TestIMRuntimeSteeringInputJoinsActiveRunAndPersistsAfterToolBatch(t *testin
 	if assistantBatch < 0 || toolResult != assistantBatch+1 || steering <= toolResult {
 		t.Fatalf("tool batch and steering order is invalid: assistant=%d result=%d steering=%d messages=%s", assistantBatch, toolResult, steering, marshalMessages(messages))
 	}
-	if !bytes.Contains(messages[steering], []byte(base64.StdEncoding.EncodeToString(image))) {
-		t.Fatal("steering image did not reach the next model request")
+	if bytes.Contains(messages[steering], []byte("data:image/png;base64,")) || bytes.Contains(messages[steering], []byte("image_url")) {
+		t.Fatal("steering image was eagerly embedded in the next model request")
 	}
-	if count := bytes.Count(messages[steering], []byte("data:image/png;base64,")); count != 1 {
-		t.Fatalf("steering image parts = %d, want exactly one", count)
+	if !bytes.Contains(messages[steering], []byte("ref: attachment:att-")) || !bytes.Contains(messages[steering], []byte("Use file_read with this reference")) {
+		t.Fatal("steering image reference did not reach the next model request")
 	}
 	ch.mu.Lock()
 	var gotWarning bool
@@ -384,6 +382,7 @@ func TestIMRuntimeActiveSteeringAttachmentWarningsAreRepliedAndRetained(t *testi
 		attachment attachment.Attachment
 		configure  func(*config.Config)
 		warning    string
+		wantWarn   bool
 	}{
 		{
 			name: "oversize",
@@ -393,6 +392,7 @@ func TestIMRuntimeActiveSteeringAttachmentWarningsAreRepliedAndRetained(t *testi
 			}},
 			configure: func(cfg *config.Config) { cfg.Multimodal.MaxAttachmentBytes = 1 },
 			warning:   "too large",
+			wantWarn:  true,
 		},
 		{
 			name: "converter failure",
@@ -488,8 +488,15 @@ func TestIMRuntimeActiveSteeringAttachmentWarningsAreRepliedAndRetained(t *testi
 				t.Fatal("active run did not complete")
 			}
 			payload := marshalMessages(messages)
-			if !strings.Contains(payload, tt.warning) || !strings.Contains(payload, "Use this file") {
-				t.Fatalf("follow-up model request missing steering warning/text: %s", payload)
+			if !strings.Contains(payload, "Use this file") {
+				t.Fatalf("follow-up model request missing steering text: %s", payload)
+			}
+			if tt.name == "converter failure" {
+				if strings.Contains(payload, tt.warning) || !strings.Contains(payload, "ref: attachment:att-") {
+					t.Fatalf("lazy upload should preserve a reference without conversion warning: %s", payload)
+				}
+			} else if !strings.Contains(payload, tt.warning) {
+				t.Fatalf("follow-up model request missing upload warning %q: %s", tt.warning, payload)
 			}
 			ch.mu.Lock()
 			gotWarning := false
@@ -497,18 +504,18 @@ func TestIMRuntimeActiveSteeringAttachmentWarningsAreRepliedAndRetained(t *testi
 				gotWarning = gotWarning || strings.Contains(reply, tt.warning)
 			}
 			ch.mu.Unlock()
-			if !gotWarning {
+			if gotWarning != tt.wantWarn {
 				t.Fatalf("Surface.Reply did not deliver warning %q", tt.warning)
 			}
 			if tt.name == "oversize" && openCount.Load() != 0 {
 				t.Fatalf("oversized attachment opened %d times, want no download", openCount.Load())
 			}
 			if tt.name == "converter failure" && openCount.Load() != 1 {
-				t.Fatalf("converter failure opened %d times, want exactly one download", openCount.Load())
+				t.Fatalf("lazy upload opened %d times, want exactly one staging download", openCount.Load())
 			}
 			ch.mu.Lock()
 			defer ch.mu.Unlock()
-			if len(ch.replyTargets) == 0 || ch.replyTargets[0].ChannelID != target.ChannelID || ch.replyTargets[0].ThreadID != target.ThreadID {
+			if tt.wantWarn && (len(ch.replyTargets) == 0 || ch.replyTargets[0].ChannelID != target.ChannelID || ch.replyTargets[0].ThreadID != target.ThreadID) {
 				t.Fatalf("warning reply target = %#v, want original room/thread %#v", ch.replyTargets, target)
 			}
 		})
@@ -608,7 +615,7 @@ func TestIMRuntimePreservesStartupInputsWhenHistoryCannotLoad(t *testing.T) {
 	select {
 	case <-openStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("initial attachment normalization did not start")
+		t.Fatal("initial attachment staging did not start")
 	}
 	steeringDone := make(chan string, 1)
 	go func() {
@@ -637,18 +644,59 @@ func TestIMRuntimePreservesStartupInputsWhenHistoryCannotLoad(t *testing.T) {
 	if len(preserved) != 2 || preserved[0].Text != "Initial request" || preserved[1].Text != "Queued while starting" {
 		t.Fatalf("preserved startup inputs = %#v", preserved)
 	}
-	foundImage := false
+	foundReference := false
 	for _, part := range preserved[0].Parts {
-		foundImage = foundImage || part.ImageURL != nil
+		foundReference = foundReference || strings.Contains(part.Text, "ref: attachment:att-")
+		if part.ImageURL != nil || strings.Contains(part.Text, "data:image/") {
+			t.Fatalf("failed inbox eagerly preserved image bytes: %#v", preserved[0].Parts)
+		}
 	}
-	if !foundImage {
-		t.Fatalf("initial image was not preserved: %#v", preserved[0].Parts)
+	if !foundReference {
+		t.Fatalf("initial attachment reference was not preserved: %#v", preserved[0].Parts)
+	}
+	ref := attachmentReference(preserved[0].Parts)
+	storageRoot := cfg.ConfigDir()
+	if storageRoot == "" {
+		storageRoot = cfg.EffectiveWorkDir()
+	}
+	stagedDir := filepath.Join(storageRoot, "data", "tmp", "staged")
+	entries, err := os.ReadDir(stagedDir)
+	if err != nil {
+		t.Fatalf("read staged attachments: %v", err)
+	}
+	stagedFound := false
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), strings.TrimPrefix(ref, "attachment:")+"-") {
+			staged, err := os.ReadFile(filepath.Join(stagedDir, entry.Name()))
+			if err != nil || !bytes.Equal(staged, image) {
+				t.Fatalf("staged original attachment mismatch: err=%v", err)
+			}
+			stagedFound = true
+		}
+	}
+	if !stagedFound {
+		t.Fatalf("failed inbox attachment %q has no staged source file", ref)
 	}
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	if len(ch.replies) == 0 || !strings.Contains(ch.replies[len(ch.replies)-1], "1 queued update(s) were preserved") {
 		t.Fatalf("startup failure did not explain preserved updates: %#v", ch.replies)
 	}
+}
+
+func attachmentReference(parts []llm.ContentPart) string {
+	for _, part := range parts {
+		start := strings.Index(part.Text, "ref: attachment:")
+		if start < 0 {
+			continue
+		}
+		value := part.Text[start+len("ref: "):]
+		if end := strings.IndexAny(value, "]\n "); end >= 0 {
+			value = value[:end]
+		}
+		return value
+	}
+	return ""
 }
 
 func marshalMessages(messages []json.RawMessage) string {

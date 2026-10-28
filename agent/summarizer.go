@@ -75,7 +75,7 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []llm.Message) ([]l
 	cutPoint := len(messages) - keepRecent
 	// Don't cut inside a tool-call exchange: walk back to a user-message boundary
 	// so recentMessages never starts with orphaned role:"tool" messages.
-	for cutPoint > startIdx && messages[cutPoint].Role != "user" {
+	for cutPoint > startIdx && (messages[cutPoint].Role != "user" || messages[cutPoint].InputReply || messages[cutPoint].ResourceInput) {
 		cutPoint--
 	}
 	oldMessages := messages[startIdx:cutPoint]
@@ -95,7 +95,7 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []llm.Message) ([]l
 				convText.WriteString(fmt.Sprintf("Earlier summary: %s\n", summary))
 			}
 		case "user":
-			convText.WriteString(fmt.Sprintf("User: %s\n", m.Content))
+			convText.WriteString(fmt.Sprintf("User: %s\n", m.TextContent()))
 		case "assistant":
 			if m.Content != "" {
 				convText.WriteString(fmt.Sprintf("Assistant: %s\n", m.Content))
@@ -176,6 +176,10 @@ Keep the summary under 300 words. Output ONLY the summary, no preamble.`,
 		Role:    "system",
 		Content: fmt.Sprintf("[Previous conversation summary]\n%s", strings.TrimSpace(summary)),
 	})
+
+	if refs := attachmentReferences(oldMessages); len(refs) > 0 {
+		newMessages = append(newMessages, llm.Message{Role: "user", Content: "[Available attachments from earlier messages]\n" + strings.Join(refs, "\n"), ResourceInput: true})
+	}
 
 	// Append recent messages, but filter out any old summaries that might be in recentMessages.
 	for _, m := range recentMessages {

@@ -41,6 +41,10 @@ func (a *Agent) RunInput(ctx context.Context, input UserInput, cb llm.StreamCall
 // Each attachment fails independently. Single-file limits and the total
 // successfully staged bytes in a turn have separate configuration settings.
 func NormalizeUserInput(ctx context.Context, text string, attachments []attachment.Attachment, cfg *config.Config, tmpMgr *TmpManager) UserInput {
+	return prepareUserInput(ctx, text, attachments, cfg, tmpMgr, true)
+}
+
+func prepareUserInput(ctx context.Context, text string, attachments []attachment.Attachment, cfg *config.Config, tmpMgr *TmpManager, stageOnly bool) UserInput {
 	input := UserInput{Text: text}
 	if len(attachments) == 0 {
 		return input
@@ -55,6 +59,11 @@ func NormalizeUserInput(ctx context.Context, text string, attachments []attachme
 	}
 	if turnLimit == int64(^uint64(0)>>1) {
 		turnLimit--
+	}
+	if stageOnly && tmpMgr == nil {
+		input.Warnings = []string{"attachments: persistent storage is unavailable"}
+		input.Parts = warningParts(text, input.Warnings)
+		return input
 	}
 	retainPaths := tmpMgr != nil
 	if tmpMgr == nil {
@@ -84,7 +93,7 @@ func NormalizeUserInput(ctx context.Context, text string, attachments []attachme
 		if remaining < limit {
 			effectiveLimit, limitName = remaining, "remaining turn attachment budget"
 		}
-		parts, warnings, size := normalizeAttachment(ctx, att, cfg, tmpMgr, effectiveLimit, retainPaths)
+		parts, warnings, size := normalizeAttachment(ctx, att, cfg, tmpMgr, effectiveLimit, retainPaths, stageOnly)
 		for index := range warnings {
 			if strings.HasPrefix(warnings[index], "too large:") {
 				warnings[index] += fmt.Sprintf(" (%s: %d bytes)", limitName, effectiveLimit)
@@ -140,7 +149,7 @@ func sanitizeAttachmentName(name string) string {
 	return name
 }
 
-func normalizeAttachment(ctx context.Context, att attachment.Attachment, cfg *config.Config, mgr *TmpManager, limit int64, retainPaths bool) ([]llm.ContentPart, []string, int64) {
+func normalizeAttachment(ctx context.Context, att attachment.Attachment, cfg *config.Config, mgr *TmpManager, limit int64, retainPaths bool, stageOnly bool) ([]llm.ContentPart, []string, int64) {
 	metadata := fmt.Sprintf("[Attachment %q; MIME: %s; size: %d bytes]", att.Filename, cleanMIME(att.MIMEType), att.Size)
 	if att.UnsupportedReason != "" {
 		return []llm.ContentPart{{Type: "text", Text: metadata}}, []string{att.UnsupportedReason}, 0
@@ -189,6 +198,14 @@ func normalizeAttachment(ctx context.Context, att attachment.Attachment, cfg *co
 	if copyErr != nil || closeErr != nil {
 		return nil, []string{"failed to read or stage attachment"}, 0
 	}
+	if stageOnly {
+		if err := mgr.saveMetadata(path, att); err != nil {
+			return nil, []string{"cannot store attachment metadata"}, 0
+		}
+		keep = true
+		ref := mgr.Reference(path)
+		return []llm.ContentPart{{Type: "text", Text: fmt.Sprintf("[Attachment %q; MIME: %s; size: %d bytes; ref: %s]\nUse file_read with this reference to read the attachment when needed.", att.Filename, cleanMIME(att.MIMEType), n, ref)}}, nil, n
+	}
 	data, err := os.ReadFile(path) // file was exclusively created and bounded above
 	if err != nil {
 		return nil, []string{"cannot read staged file"}, 0
@@ -209,37 +226,8 @@ func normalizeAttachment(ctx context.Context, att attachment.Attachment, cfg *co
 	if isImage && cfg.Multimodal.Vision {
 		return []llm.ContentPart{{Type: "image_url", ImageURL: &llm.ImageURLPart{URL: "data:" + sniffed + ";base64," + base64.StdEncoding.EncodeToString(data), Detail: "auto"}}}, nil, n
 	}
-	// Prefer the content-derived image extension when a filename is missing or
-	// misleading, so vision-disabled images can still use a configured converter.
-	convExt := strings.TrimPrefix(ext, ".")
-	if isImage {
-		if e := imageMIMEExtension(sniffed); e != "" {
-			convExt = e
-		}
-	}
 	var warnings []string
-	conv := cfg.FindConverter(strings.TrimPrefix(ext, "."))
-	if conv == nil {
-		conv = cfg.FindConverter(convExt)
-	}
-	if conv == nil {
-		// Media often arrives without an extension. Prefer the sniffed MIME,
-		// then the platform hint, to locate an existing configured converter.
-		for _, mediaType := range []string{sniffed, declared} {
-			if mediaType == "application/octet-stream" {
-				continue
-			}
-			extensions, _ := mime.ExtensionsByType(mediaType)
-			for _, extension := range extensions {
-				if conv = cfg.FindConverter(strings.TrimPrefix(extension, ".")); conv != nil {
-					break
-				}
-			}
-			if conv != nil {
-				break
-			}
-		}
-	}
+	conv := attachmentConverter(cfg, att.Filename, sniffed, declared)
 	if conv != nil {
 		converted, outputPath, truncated, convErr := runConverterContext(ctx, path, conv, mgr)
 		if convErr == nil {
@@ -299,6 +287,32 @@ func cleanMIME(s string) string {
 	}
 	return strings.ToLower(m)
 }
+
+// attachmentConverter is shared by file_read selection and document decoding.
+// Content-derived image formats and platform MIME hints cover extensionless files.
+func attachmentConverter(cfg *config.Config, filename, sniffed, declared string) *config.ConverterConfig {
+	if conv := cfg.FindConverter(strings.TrimPrefix(strings.ToLower(filepath.Ext(filename)), ".")); conv != nil {
+		return conv
+	}
+	if ext := imageMIMEExtension(sniffed); ext != "" {
+		if conv := cfg.FindConverter(ext); conv != nil {
+			return conv
+		}
+	}
+	for _, mediaType := range []string{sniffed, declared} {
+		if mediaType == "application/octet-stream" || mediaType == "" {
+			continue
+		}
+		extensions, _ := mime.ExtensionsByType(mediaType)
+		for _, extension := range extensions {
+			if conv := cfg.FindConverter(strings.TrimPrefix(extension, ".")); conv != nil {
+				return conv
+			}
+		}
+	}
+	return nil
+}
+
 func isVisionMIME(m string) bool {
 	return m == "image/png" || m == "image/jpeg" || m == "image/gif" || m == "image/webp"
 }

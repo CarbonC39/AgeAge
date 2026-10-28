@@ -67,7 +67,7 @@ var coreToolCatalog = []toolCatalogSpec{
 		availability: ToolDefault, configurable: true,
 	},
 	{prototype: func() tools.Tool { return &tools.FileReadTool{} }, runtime: func(c toolBuildContext) tools.Tool {
-		return &tools.FileReadTool{Security: c.factory.SecurityChecker, DocsDir: c.factory.DocsDir}
+		return &tools.FileReadTool{Security: c.factory.SecurityChecker, DocsDir: c.factory.DocsDir, ResourceReader: resourceReaderFor(c.currentAgent)}
 	}, availability: ToolDefault, configurable: true},
 	{prototype: func() tools.Tool { return &tools.FileWriteTool{} }, runtime: func(c toolBuildContext) tools.Tool {
 		return &tools.FileWriteTool{Security: c.factory.SecurityChecker, Supervised: c.supervised, ConfirmFunc: c.confirmFile}

@@ -17,6 +17,8 @@ import (
 // FileReadTool reads file content.
 type FileReadTool struct {
 	Security *security.Checker
+	// ResourceReader handles attachment-backed paths and applies its own path security.
+	ResourceReader func(ctx context.Context, path string, startLine, endLine int) (result Result, handled bool, err error)
 	// DocsDir, if set, is the virtual directory framework docs are served from.
 	// Files under it are read from the embedded agentdocs FS when no real file
 	// exists on disk, so the docs never need to be extracted to disk.
@@ -26,7 +28,7 @@ type FileReadTool struct {
 func (t *FileReadTool) Name() string { return "file_read" }
 
 func (t *FileReadTool) Description() string {
-	return "Read the contents of a file. " +
+	return "Read the contents of a file or attachment reference, including images and documents, on demand. " +
 		"Use start_line and end_line to read a specific range (1-based, inclusive). " +
 		"Returns at most 500 lines per call; use start_line to page through larger files."
 }
@@ -37,7 +39,7 @@ func (t *FileReadTool) Parameters() map[string]any {
 		"properties": map[string]any{
 			"path": map[string]any{
 				"type":        "string",
-				"description": "The path to the file to read.",
+				"description": "A file path or attachment reference to read, including images and documents (loaded on demand).",
 			},
 			"start_line": map[string]any{
 				"type":        "integer",
@@ -54,18 +56,40 @@ func (t *FileReadTool) Parameters() map[string]any {
 
 const fileReadMaxLines = 500
 
-func (t *FileReadTool) Execute(_ context.Context, args json.RawMessage) (string, error) {
+func (t *FileReadTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	result, err := t.ExecuteResult(ctx, args)
+	return result.Text, err
+}
+
+func (t *FileReadTool) ExecuteResult(ctx context.Context, args json.RawMessage) (Result, error) {
 	var params struct {
 		Path      string `json:"path"`
 		StartLine int    `json:"start_line"`
 		EndLine   int    `json:"end_line"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
+		return Result{}, fmt.Errorf("invalid arguments: %w", err)
 	}
+	if params.StartLine > 0 && params.EndLine > 0 && params.EndLine < params.StartLine {
+		return Result{}, fmt.Errorf("invalid arguments: end_line must be greater than or equal to start_line")
+	}
+	if t.ResourceReader != nil {
+		result, handled, err := t.ResourceReader(ctx, params.Path, params.StartLine, params.EndLine)
+		if err != nil {
+			return Result{}, err
+		}
+		if handled {
+			return result, nil
+		}
+	}
+	text, err := t.executeText(params.Path, params.StartLine, params.EndLine)
+	return Result{Text: text}, err
+}
+
+func (t *FileReadTool) executeText(requestedPath string, startLine, endLine int) (string, error) {
 
 	// CheckPath resolves symlinks and returns the canonical safe path.
-	path, err := t.Security.CheckPath(params.Path)
+	path, err := t.Security.CheckPath(requestedPath)
 	if err != nil {
 		return "", fmt.Errorf("access denied: %s", err)
 	}
@@ -80,11 +104,11 @@ func (t *FileReadTool) Execute(_ context.Context, args json.RawMessage) (string,
 	totalLines := len(lines)
 
 	// Resolve and clamp the requested range.
-	start := params.StartLine
+	start := startLine
 	if start <= 0 {
 		start = 1
 	}
-	end := params.EndLine
+	end := endLine
 	if end <= 0 {
 		end = start + fileReadMaxLines - 1
 	}

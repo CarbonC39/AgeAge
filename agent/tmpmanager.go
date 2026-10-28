@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,11 +12,14 @@ import (
 )
 
 // TmpManager tracks agent-owned temporary files and garbage-collects them
-// after each run. All files live under <workspace>/data/tmp/.
+// after each run. Files live under <config-dir>/data/tmp/ (or the workdir for
+// an in-memory configuration without a config directory).
 type TmpManager struct {
-	mu    sync.Mutex
-	dir   string   // base directory, created lazily
-	files []string // absolute paths of live managed files
+	mu     sync.Mutex
+	readMu sync.Mutex
+	cache  map[string]cachedRead
+	dir    string   // base directory, created lazily
+	files  []string // absolute paths of live managed files
 }
 
 func newTmpManager(workspace string) *TmpManager {
@@ -42,7 +46,11 @@ func (t *TmpManager) newFile(dir, suffix string) (string, error) {
 		return "", fmt.Errorf("tmpmanager: mkdir: %w", err)
 	}
 
-	f, err := os.CreateTemp(dir, "att-*"+suffix)
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("att-%x%s", token, suffix)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return "", fmt.Errorf("tmpmanager: create: %w", err)
 	}
@@ -86,7 +94,7 @@ func (t *TmpManager) GC(messages []llm.Message) {
 
 	var live []string
 	for _, path := range t.files {
-		if strings.Contains(corpus, path) {
+		if strings.Contains(corpus, path) || strings.Contains(corpus, t.Reference(path)) {
 			live = append(live, path)
 			continue
 		}
@@ -102,12 +110,15 @@ func (t *TmpManager) GC(messages []llm.Message) {
 // ClearAll removes every managed tmp file unconditionally.
 // Call from ClearHistory().
 func (t *TmpManager) ClearAll() {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, path := range t.files {
 		os.Remove(path) //nolint:errcheck
 	}
 	t.files = nil
+	t.cache = nil
 }
 
 // StagingDir returns the directory where copy-on-attach file copies are stored.

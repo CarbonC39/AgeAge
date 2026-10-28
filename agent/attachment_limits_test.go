@@ -18,7 +18,7 @@ func TestDefaultAttachmentLimitsAcceptTwoSixMiBFiles(t *testing.T) {
 	}, cfg, newTmpManager(t.TempDir()))
 	files := 0
 	for _, part := range input.Parts {
-		if strings.HasPrefix(part.Text, "[File ") {
+		if strings.HasPrefix(part.Text, "[Attachment ") {
 			files++
 		}
 	}

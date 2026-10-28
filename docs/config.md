@@ -482,7 +482,7 @@ allowed_domains = []
 
 ## `[multimodal]`
 
-Controls file attachment processing for both the CLI (`@path` syntax) and the HTTP API (multipart uploads).
+Controls CLI (`@path`) and IM attachment staging and on-demand `file_read` processing. HTTP multimodal content arrays are forwarded separately.
 
 ```toml
 [multimodal]
@@ -490,7 +490,7 @@ vision         = true
 max_attachment_bytes = 10485760      # 10 MiB per file
 max_turn_attachment_bytes = 41943040 # 40 MiB total per turn
 
-# Converters turn non-image files into plain text before sending to the LLM.
+# Converters run when the agent calls file_read, not when the file is uploaded.
 # {input} is replaced with the source file path; {output} with a managed .md tmp path.
 [[multimodal.converters]]
 extensions = ["pdf"]
@@ -503,7 +503,7 @@ command    = "libreoffice --headless --convert-to txt:Text {input} --outdir {out
 
 | Key                        | Type | Default      | Description |
 |----------------------------|------|--------------|-------------|
-| `vision`                   | bool | `true`       | When `true`, verified images are base64-encoded and sent as `image_url` content parts directly to the LLM. When `false`, configured converters may extract text from image formats. |
+| `vision`                   | bool | `true`       | When `true`, images explicitly read with `file_read` are base64-encoded and sent as `image_url` content parts. When `false`, configured converters may extract text from image formats. |
 | `max_attachment_bytes`     | int  | `10485760`   | Maximum size of each incoming file in bytes (default 10 MiB). |
 | `max_turn_attachment_bytes`| int  | `41943040`   | Maximum total successfully downloaded attachment bytes in one turn (default 40 MiB). |
 | `max_image_bytes`          | int  | deprecated   | Deprecated alias for `max_attachment_bytes`, retained for old config files. It is used only when `max_attachment_bytes` is not specified. |
@@ -534,9 +534,9 @@ The token substitution happens at the **token level**, not via shell expansion �
 
 If the converter writes to stdout instead of `{output}`, the output is captured and written to the managed file automatically.
 
-**Output limits:** Converter output is capped at **512 KB**. Content beyond the limit is truncated at the last newline and a `[... output truncated at 512 KB ...]` notice is appended.
+**Output limits:** Parsed document text is capped at **512 KiB**, preserving UTF-8 boundaries and appending a truncation notice. Converter output files have an additional **1 MiB** hard limit. Each `file_read` returns at most 500 selected lines.
 
-**Tmp file lifecycle:** Converted output is written to `data/tmp/` inside the workspace. These files are garbage-collected automatically after each turn — a file is deleted as soon as it is no longer referenced anywhere in the conversation history.
+**Attachment lifecycle:** Uploads are staged privately under the config directory’s `data/tmp/staged/` and represented by opaque references. Originals remain available while referenced by history; references are preserved through summarization and reload. Parsing runs on demand in temporary storage, and bounded text results are cached in memory by content and configuration. Clearing history removes managed originals.
 
 **CLI usage:**
 
@@ -546,7 +546,7 @@ In CLI mode, attach files using the `@path` syntax inline with your message:
 You ▸ Summarize @report.pdf and compare with @notes.docx
 ```
 
-Each `@path` token is resolved to an absolute path, processed through the appropriate converter (or vision path for images), and attached as a content part. Tokens that are not resolvable file paths (e.g. email addresses) are left as-is in the text.
+Each `@path` token is resolved to an absolute path and staged as a metadata/reference content part. The agent decides whether to call `file_read`; text is read by line, documents use the configured converter, and images become vision content only on read. Tokens that are not resolvable file paths (e.g. email addresses) are left as-is in the text.
 
 ---
 

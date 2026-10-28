@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -696,6 +697,14 @@ func (e *PipelineExecutor) runAgentNodeAttempt(
 
 	e.debugf("Agent▷", "%s  %q", node.ID, truncateStr(taskPrompt, 200))
 
+	if access, ok := ctx.Value(attachmentAccessKey{}).(map[string]bool); ok && len(access) > 0 {
+		refs := make([]string, 0, len(access))
+		for ref := range access {
+			refs = append(refs, ref)
+		}
+		sort.Strings(refs)
+		taskPrompt += "\n\n[Available attachments; use file_read only when needed]\n" + strings.Join(refs, "\n")
+	}
 	runResult, runErr := subAgent.Run(ctx, taskPrompt, nil)
 
 	// Read the structured result. Channel has capacity 1 so the write in

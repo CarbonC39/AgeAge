@@ -7,7 +7,11 @@ import "time"
 // treats only explicitly read-only tools as safe to run in parallel.
 
 func (t *FileReadTool) Metadata() ToolMetadata {
-	return ToolMetadata{ReadOnly: true, Idempotent: true, Risk: RiskLow, DefaultTimeout: 30 * time.Second, ConcurrencyKey: "filesystem"}
+	timeout := 30 * time.Second
+	if t.ResourceReader != nil {
+		timeout = 65 * time.Second
+	} // allow the converter's 60-second budget
+	return ToolMetadata{ReadOnly: true, Idempotent: true, Risk: RiskLow, DefaultTimeout: timeout, ConcurrencyKey: "filesystem"}
 }
 
 func (t *FileWriteTool) Metadata() ToolMetadata {

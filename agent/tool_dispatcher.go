@@ -46,19 +46,29 @@ func (d *ToolDispatcher) Execute(
 	args json.RawMessage,
 	hooks ToolDispatchHooks,
 ) (string, error) {
+	result, err := d.ExecuteResult(ctx, name, args, hooks)
+	return result.Text, err
+}
+
+func (d *ToolDispatcher) ExecuteResult(
+	ctx context.Context,
+	name string,
+	args json.RawMessage,
+	hooks ToolDispatchHooks,
+) (tools.Result, error) {
 	if d == nil || d.Registry == nil {
-		return "", fmt.Errorf("tool dispatcher has no registry")
+		return tools.Result{}, fmt.Errorf("tool dispatcher has no registry")
 	}
 
 	execArgs := args
 	displayArgs := string(args)
 	if d.CredMgr != nil {
 		if d.CredMgr.ContainsCredPath(displayArgs) {
-			return "", fmt.Errorf("direct access to the credentials file is system-protected and not permitted")
+			return tools.Result{}, fmt.Errorf("direct access to the credentials file is system-protected and not permitted")
 		}
 		substituted, err := d.CredMgr.SubstituteJSON(execArgs)
 		if err != nil {
-			return "", fmt.Errorf("credential substitution failed: %w", err)
+			return tools.Result{}, fmt.Errorf("credential substitution failed: %w", err)
 		}
 		execArgs = substituted
 		// Presentation keeps the original {{cred:name}} placeholders. Scrubbing a
@@ -83,13 +93,18 @@ func (d *ToolDispatcher) Execute(
 		execCtx, cancel = context.WithTimeout(ctx, metadata.DefaultTimeout)
 		defer cancel()
 	}
-	result, err := d.Registry.Execute(execCtx, name, execArgs)
+	result, err := d.Registry.ExecuteResult(execCtx, name, execArgs)
 	if hooks.End != nil {
 		hooks.End(name)
 	}
 
 	if d.CredMgr != nil {
-		result = d.CredMgr.Scrub(result)
+		result.Text = d.CredMgr.Scrub(result.Text)
+		for i := range result.Parts {
+			if result.Parts[i].Type == "text" {
+				result.Parts[i].Text = d.CredMgr.Scrub(result.Parts[i].Text)
+			}
+		}
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			redacted := d.CredMgr.Scrub(err.Error())
 			if redacted != err.Error() {
@@ -103,5 +118,11 @@ func (d *ToolDispatcher) Execute(
 // ExecuteTool exposes policy-compliant tool execution for external adapters
 // such as the MCP server.
 func (a *Agent) ExecuteTool(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return NewToolDispatcher(a.registry, a.CredMgr).Execute(ctx, name, args, ToolDispatchHooks{})
+	result, err := a.ExecuteToolResult(ctx, name, args)
+	return result.Text, err
+}
+
+func (a *Agent) ExecuteToolResult(ctx context.Context, name string, args json.RawMessage) (tools.Result, error) {
+	ctx = withAttachmentAccess(ctx, attachmentReferences(a.conv.All()))
+	return NewToolDispatcher(a.registry, a.CredMgr).ExecuteResult(ctx, name, args, ToolDispatchHooks{})
 }

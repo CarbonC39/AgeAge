@@ -68,7 +68,7 @@ func normalizeConverterStdout(t *testing.T, helper string) UserInput {
 	a := attachment.Attachment{Filename: "boundary.docx", Size: 6, Open: func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader("source")), nil
 	}}
-	return NormalizeUserInput(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
+	return normalizeForRead(context.Background(), "", []attachment.Attachment{a}, cfg, newTmpManager(t.TempDir()))
 }
 
 func testingHelperMode(name string) bool {
@@ -172,7 +172,7 @@ func normalizeConverterFile(t *testing.T, mgr *TmpManager, helper string, ctx co
 	a := attachment.Attachment{Filename: "large.docx", Size: 6, Open: func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader("source")), nil
 	}}
-	return NormalizeUserInput(ctx, "", []attachment.Attachment{a}, cfg, mgr)
+	return normalizeForRead(ctx, "", []attachment.Attachment{a}, cfg, mgr)
 }
 
 func converterHelperOutputPath() string {

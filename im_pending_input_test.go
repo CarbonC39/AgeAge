@@ -42,7 +42,7 @@ func TestAnswerPendingIMInputReturnsWhileChatLockHeldAndDeliversImage(t *testing
 	}
 	done := make(chan result, 1)
 	go func() {
-		handled, reply := answerPendingIMInput(context.Background(), msg, scope, manager, cfg, nil)
+		handled, reply := answerPendingIMInput(context.Background(), msg, scope, manager, cfg, imTmpManager(t, cfg))
 		done <- result{handled, reply}
 	}()
 	var got result
@@ -59,7 +59,7 @@ func TestAnswerPendingIMInputReturnsWhileChatLockHeldAndDeliversImage(t *testing
 	}
 	select {
 	case answer := <-answerCh:
-		if len(answer.Parts) != 1 || answer.Parts[0].Type != "image_url" || answer.Parts[0].ImageURL == nil || !strings.HasPrefix(answer.Parts[0].ImageURL.URL, "data:image/png;base64,") {
+		if len(answer.Parts) != 1 || answer.Parts[0].Type != "text" || !strings.Contains(answer.Parts[0].Text, "attachment:att-") || strings.Contains(answer.Parts[0].Text, "base64,") {
 			t.Fatalf("typed pending answer = %#v", answer)
 		}
 	case <-time.After(time.Second):
@@ -88,7 +88,7 @@ func TestAnswerPendingIMInputDeliversCaptionFilesAndWarningsOnce(t *testing.T) {
 	msg := channel.IncomingMessage{ChannelType: "matrix", ChannelID: "room", ThreadID: "thread", SenderID: "alice", Text: "please inspect", Attachments: []attachment.Attachment{image, text, failed}}
 	cfg := config.DefaultConfig()
 	cfg.Multimodal.Vision = true
-	handled, reply := answerPendingIMInput(context.Background(), msg, scope, manager, cfg, nil)
+	handled, reply := answerPendingIMInput(context.Background(), msg, scope, manager, cfg, imTmpManager(t, cfg))
 	if !handled || !strings.Contains(reply, "download failed") || !strings.Contains(reply, "Got it") {
 		t.Fatalf("warning reply = (handled=%v, %q)", handled, reply)
 	}
@@ -102,10 +102,10 @@ func TestAnswerPendingIMInputDeliversCaptionFilesAndWarningsOnce(t *testing.T) {
 		}
 		var sawImage, sawText, sawWarning bool
 		for _, part := range answer.Parts {
-			if part.Type == "image_url" {
+			if part.Type == "text" && strings.Contains(part.Text, `Attachment "photo"`) && strings.Contains(part.Text, "attachment:att-") {
 				sawImage = true
 			}
-			if part.Type == "text" && strings.Contains(part.Text, "log details") {
+			if part.Type == "text" && strings.Contains(part.Text, `Attachment "notes.txt"`) && !strings.Contains(part.Text, "log details") {
 				sawText = true
 			}
 			if part.Type == "text" && strings.Contains(part.Text, "download failed") {
@@ -181,7 +181,8 @@ func TestAnswerPendingIMInputDoesNotAnswerReplacementQuestion(t *testing.T) {
 		_, replacement = manager.RequestUserInputScoped(scope)
 		return io.NopCloser(strings.NewReader("answer for the original question")), nil
 	}}}}
-	handled, reply := answerPendingIMInput(context.Background(), msg, scope, manager, config.DefaultConfig(), nil)
+	cfg := config.DefaultConfig()
+	handled, reply := answerPendingIMInput(context.Background(), msg, scope, manager, cfg, imTmpManager(t, cfg))
 	if !handled || !strings.Contains(reply, "no longer waiting") {
 		t.Fatalf("stale answer must be rejected: handled=%v reply=%q", handled, reply)
 	}

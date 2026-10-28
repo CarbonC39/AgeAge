@@ -41,6 +41,8 @@ type Message struct {
 	// InputReply marks an ask_user answer within an existing run. It is
 	// persisted locally but excluded from provider JSON and session turn counts.
 	InputReply bool
+	// ResourceInput is a framework-generated resource result, not a user turn.
+	ResourceInput bool
 	// ReasoningContent captures thinking-model output (e.g. Gemini's reasoning_content).
 	// Always stripped before any outbound request.
 	ReasoningContent string

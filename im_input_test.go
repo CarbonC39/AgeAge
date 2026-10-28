@@ -23,6 +23,15 @@ func imAttachment(name, mime string, data string) attachment.Attachment {
 	}}
 }
 
+func imTmpManager(t *testing.T, cfg *config.Config) *agent.TmpManager {
+	t.Helper()
+	cfg.Workspace = t.TempDir()
+	cfg.WorkDir = cfg.Workspace
+	ag := agent.NewAgent(cfg, nil, nil, nil, nil, false)
+	t.Cleanup(ag.TmpManager().ClearAll)
+	return ag.TmpManager()
+}
+
 func TestNormalizeIMInputCombinesCaptionImageAndLogOnce(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Multimodal.Vision = true
@@ -39,7 +48,7 @@ func TestNormalizeIMInputCombinesCaptionImageAndLogOnce(t *testing.T) {
 		return io.NopCloser(strings.NewReader("event 17")), nil
 	}
 	msg := channel.IncomingMessage{ChannelType: "telegram", SenderID: "user-1", SenderName: "Mina", IsGroupChat: true, Text: "please inspect", Attachments: []attachment.Attachment{image, log}}
-	in := normalizeIMInput(context.Background(), msg, cfg, nil)
+	in := normalizeIMInput(context.Background(), msg, cfg, imTmpManager(t, cfg))
 	if in.Text != "[Mina]: please inspect" {
 		t.Fatalf("Text = %q", in.Text)
 	}
@@ -47,17 +56,17 @@ func TestNormalizeIMInputCombinesCaptionImageAndLogOnce(t *testing.T) {
 		t.Fatalf("attachment Open counts image=%d log=%d", imageOpens, logOpens)
 	}
 	if len(in.Parts) != 3 {
-		t.Fatalf("expected caption, image, and log parts; got %#v", in.Parts)
+		t.Fatalf("expected caption and two attachment references; got %#v", in.Parts)
 	}
 	if in.Parts[0].Type != "text" || !strings.Contains(in.Parts[0].Text, "[Mina]: please inspect") {
 		t.Fatalf("sender prefix/caption missing: %#v", in.Parts[0])
 	}
-	if in.Parts[1].Type != "image_url" || in.Parts[1].ImageURL == nil || !strings.HasPrefix(in.Parts[1].ImageURL.URL, "data:image/png;base64,") {
-		t.Fatalf("image part missing: %#v", in.Parts[1])
+	if in.Parts[1].Type != "text" || !strings.Contains(in.Parts[1].Text, `Attachment "photo.bin"`) || !strings.Contains(in.Parts[1].Text, "attachment:att-") {
+		t.Fatalf("image reference metadata missing: %#v", in.Parts[1])
 	}
 	all := strings.Join(imPartTexts(in.Parts), " ")
-	if !strings.Contains(all, "event 17") {
-		t.Fatalf("log content absent from input: %#v", in.Parts)
+	if !strings.Contains(all, `Attachment "event.log"`) || strings.Contains(all, "event 17") || strings.Contains(all, "minimal-image") || strings.Contains(all, "base64,") {
+		t.Fatalf("upload should contain metadata without attachment payload: %#v", in.Parts)
 	}
 	if strings.Contains(all, "[image attachment]") || strings.Contains(all, "[attachment]") {
 		t.Fatalf("generic placeholder leaked: %q", all)
@@ -70,14 +79,14 @@ func TestNormalizeIMInputWarningsReachUserAndModel(t *testing.T) {
 	good := imAttachment("notes.txt", "text/plain", "read this")
 	unsupported := attachment.Attachment{Filename: "voice.ogg", MIMEType: "audio/ogg", Size: 4, UnsupportedReason: "audio download is unsupported"}
 	failed := attachment.Attachment{Filename: "lost.txt", MIMEType: "text/plain", Open: func(context.Context) (io.ReadCloser, error) { return nil, io.ErrUnexpectedEOF }}
-	in := normalizeIMInput(context.Background(), channel.IncomingMessage{Text: "caption", Attachments: []attachment.Attachment{good, unsupported, failed}}, cfg, nil)
+	in := normalizeIMInput(context.Background(), channel.IncomingMessage{Text: "caption", Attachments: []attachment.Attachment{good, unsupported, failed}}, cfg, imTmpManager(t, cfg))
 	feedback := imInputWarnings(in)
 	if !strings.Contains(feedback, "audio download is unsupported") || !strings.Contains(feedback, "download failed") {
 		t.Fatalf("user feedback lacks attachment warnings: %q", feedback)
 	}
 	modelText := strings.Join(imPartTexts(in.Parts), " ")
-	if !strings.Contains(modelText, "Attachment warning") || !strings.Contains(modelText, "read this") {
-		t.Fatalf("warning/content parts not supplied to model: %#v", in.Parts)
+	if !strings.Contains(modelText, "Attachment warning") || !strings.Contains(modelText, `Attachment "notes.txt"`) || strings.Contains(modelText, "read this") {
+		t.Fatalf("warning/metadata parts not supplied to model: %#v", in.Parts)
 	}
 	if !strings.Contains(modelText, "audio download is unsupported") || !strings.Contains(modelText, "download failed") {
 		t.Fatalf("model parts lack warning detail: %q", modelText)
@@ -87,19 +96,19 @@ func TestNormalizeIMInputWarningsReachUserAndModel(t *testing.T) {
 func TestNormalizeIMInputVisionTextAndUnsupportedBehavior(t *testing.T) {
 	png := "\x89PNG\r\n\x1a\nimage"
 	visionCfg := config.DefaultConfig()
-	vision := normalizeIMInput(context.Background(), channel.IncomingMessage{Attachments: []attachment.Attachment{imAttachment("p.dat", "", png)}}, visionCfg, nil)
-	if len(vision.Parts) != 1 || vision.Parts[0].Type != "image_url" {
-		t.Fatalf("vision attachment = %#v", vision.Parts)
+	vision := normalizeIMInput(context.Background(), channel.IncomingMessage{Attachments: []attachment.Attachment{imAttachment("p.dat", "", png)}}, visionCfg, imTmpManager(t, visionCfg))
+	if len(vision.Parts) != 1 || vision.Parts[0].Type != "text" || !strings.Contains(vision.Parts[0].Text, "attachment:att-") || strings.Contains(vision.Parts[0].Text, "base64,") {
+		t.Fatalf("vision upload should only provide attachment reference: %#v", vision.Parts)
 	}
 
 	textCfg := config.DefaultConfig()
 	textCfg.Multimodal.Vision = false
-	textInput := normalizeIMInput(context.Background(), channel.IncomingMessage{Attachments: []attachment.Attachment{imAttachment("note.txt", "text/plain", "plain words")}}, textCfg, nil)
-	if len(textInput.Parts) != 1 || !strings.Contains(textInput.Parts[0].Text, "plain words") {
-		t.Fatalf("text attachment = %#v", textInput.Parts)
+	textInput := normalizeIMInput(context.Background(), channel.IncomingMessage{Attachments: []attachment.Attachment{imAttachment("note.txt", "text/plain", "plain words")}}, textCfg, imTmpManager(t, textCfg))
+	if len(textInput.Parts) != 1 || !strings.Contains(textInput.Parts[0].Text, `Attachment "note.txt"`) || strings.Contains(textInput.Parts[0].Text, "plain words") {
+		t.Fatalf("text upload should contain metadata only: %#v", textInput.Parts)
 	}
 
-	unsupported := normalizeIMInput(context.Background(), channel.IncomingMessage{Attachments: []attachment.Attachment{{Filename: "clip.mp4", MIMEType: "video/mp4", UnsupportedReason: "video unsupported"}}}, visionCfg, nil)
+	unsupported := normalizeIMInput(context.Background(), channel.IncomingMessage{Attachments: []attachment.Attachment{{Filename: "clip.mp4", MIMEType: "video/mp4", UnsupportedReason: "video unsupported"}}}, visionCfg, imTmpManager(t, visionCfg))
 	if len(unsupported.Warnings) == 0 || !strings.Contains(imInputWarnings(unsupported), "video unsupported") {
 		t.Fatalf("unsupported input not reported: %#v", unsupported)
 	}
@@ -219,7 +228,7 @@ func TestRunInputSubmitsNormalizedPartsWithoutSchedulingDependency(t *testing.T)
 		}
 	}
 	joined := strings.Join(imPartTexts(user.Parts), " ")
-	if !strings.Contains(joined, "hello") || !strings.Contains(joined, "payload") {
+	if !strings.Contains(joined, "hello") || !strings.Contains(joined, `Attachment "note.txt"`) || strings.Contains(joined, "payload") {
 		t.Fatalf("model user message lacks normalized content: %#v", user.Parts)
 	}
 }

@@ -121,7 +121,7 @@ func TestBalancedRunCreatesEditableStatusCardAndCompletesInPlace(t *testing.T) {
 	if err := run.Handle(event.Event{Kind: event.RunStarted}); err != nil {
 		t.Fatal(err)
 	}
-	if len(surface.sent) != 1 || !strings.Contains(surface.sent[0], "Working") {
+	if len(surface.sent) != 1 || surface.sent[0] != "Thinking" {
 		t.Fatalf("balanced run did not start an editable status card: %#v", surface.sent)
 	}
 	if err := run.Handle(event.Event{Kind: event.RunCompleted}); err != nil {
@@ -139,7 +139,7 @@ func TestBalancedRunCreatesEditableStatusCardAndCompletesInPlace(t *testing.T) {
 	if err := run.Complete("final answer", nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(surface.sent) != 1 || len(surface.updated) != 1 || !strings.Contains(surface.updated[0], "Completed") || !strings.HasSuffix(surface.updated[0], "final answer") {
+	if len(surface.sent) != 1 || len(surface.updated) != 1 || surface.updated[0] != "final answer" {
 		t.Fatalf("final answer was not delivered in the same card: sent=%#v updated=%#v", surface.sent, surface.updated)
 	}
 }
@@ -203,7 +203,7 @@ func TestRunCoalescesUpdatesClosesTimerAndDeliversResultOnce(t *testing.T) {
 		t.Fatalf("expected coalesced status and terminal update: %#v", surface.updated)
 	}
 	last := surface.updated[len(surface.updated)-1]
-	if !strings.Contains(last, "Completed") || strings.Contains(last, "Step 1 Step 2") || strings.Contains(last, "Last activity:") || !strings.Contains(last, "final output") {
+	if last != "final output" {
 		t.Fatalf("terminal card = %q", last)
 	}
 	updates := len(surface.updated)
@@ -260,7 +260,7 @@ func TestCompleteFallsBackToNewCardWhenEditFails(t *testing.T) {
 	if err := run.Complete(longResult, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(surface.sent) != 2 || !strings.Contains(surface.sent[1], "Completed") || !strings.HasSuffix(surface.sent[1], longResult) {
+	if len(surface.sent) != 2 || surface.sent[1] != longResult {
 		t.Fatalf("fallback should carry complete result once: sends=%d final length=%d", len(surface.sent), len(surface.sent[len(surface.sent)-1]))
 	}
 	if run.MessageID() != "thread-2" {

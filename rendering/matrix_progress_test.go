@@ -51,10 +51,10 @@ func TestBalancedMatrixProgressEditsOriginalCardInItsThread(t *testing.T) {
 	if err := run.Complete("answer", nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(requests) != 5 || run.MessageID() != "$event1" {
+	if len(requests) != 4 || run.MessageID() != "$event1" {
 		t.Fatalf("status card was not reused for all stages: requests=%#v message=%q", requests, run.MessageID())
 	}
-	for i, want := range []string{"Thinking", "Running file_read", "Finished file_read", "Completed"} {
+	for i, want := range []string{"**file_read**", "**file_read** · Returned", "answer"} {
 		body := requests[i+1]
 		rel, _ := body["m.relates_to"].(map[string]any)
 		content, _ := body["m.new_content"].(map[string]any)

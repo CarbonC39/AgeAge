@@ -3,7 +3,6 @@ package rendering
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -22,27 +21,34 @@ type State struct {
 	Plan     string
 	Activity string
 	Pending  int
+	Active   []Activity
+	Recent   []Activity
 }
 
 // Render formats one state snapshot. It deliberately describes the latest
 // state rather than appending an event log, so edits remain compact.
 func Render(state State) string {
-	phase := state.Phase
-	if phase == "" {
-		phase = "Working"
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "**Agent — %s**", phase)
-	if state.Plan != "" {
-		fmt.Fprintf(&b, "\nPlan: %s", state.Plan)
-	}
+	var sections []string
 	if state.Activity != "" {
-		fmt.Fprintf(&b, "\nLast activity: %s", state.Activity)
+		sections = append(sections, state.Activity)
+	}
+	for _, activity := range state.Active {
+		sections = append(sections, activity.render(false))
+	}
+	if state.Plan != "" {
+		sections = append(sections, state.Plan)
 	}
 	if state.Pending > 0 {
-		fmt.Fprintf(&b, "\nPending updates: %d", state.Pending)
+		sections = append(sections, fmt.Sprintf("Pending updates: %d", state.Pending))
 	}
-	return b.String()
+	if len(state.Recent) > 0 {
+		var recent []string
+		for i := len(state.Recent) - 1; i >= 0; i-- {
+			recent = append(recent, state.Recent[i].render(true))
+		}
+		sections = append(sections, "Recent activity\n\n"+strings.Join(recent, "\n\n"))
+	}
+	return strings.Join(sections, "\n\n")
 }
 
 // Run renders one event stream to a single conversation surface. Each instance
@@ -219,7 +225,7 @@ func (r *Run) Handle(ev event.Event) error {
 	switch ev.Kind {
 	case event.RunStarted:
 		r.state.Phase = "Working"
-		r.state.Activity = "Starting"
+		r.state.Activity = "Thinking"
 	case event.ModelStarted:
 		r.state.Phase = "Working"
 		r.state.Activity = "Thinking"
@@ -228,26 +234,25 @@ func (r *Run) Handle(ev event.Event) error {
 		}
 	case event.PlanUpdated:
 		r.state.Phase = "Working"
-		r.state.Plan = oneLine(ev.Text)
-		r.state.Activity = "Plan updated"
+		r.state.Plan = strings.TrimSpace(ev.Text)
 	case event.Waiting:
 		r.state.Phase = "Waiting"
 		r.state.Activity = "Waiting for your answer"
 	case event.ToolStarted:
 		r.state.Phase = "Working"
-		r.state.Activity = toolActivity(ev.Name, ev.Arguments, false)
+		r.state.startActivity(ev)
 	case event.ToolCompleted:
 		r.state.Phase = "Working"
-		r.state.Activity = toolActivity(ev.Name, "", true)
+		r.state.finishActivity(ev)
 		if ev.Name == "ask_user" {
 			r.state.Activity = "Continuing with your answer"
 		}
 	case event.SubagentStarted:
 		r.state.Phase = "Working"
-		r.state.Activity = "Delegating work to a sub-agent"
+		r.state.startActivity(ev)
 	case event.SubagentCompleted:
 		r.state.Phase = "Working"
-		r.state.Activity = "Sub-agent finished"
+		r.state.finishActivity(ev)
 	case event.InputUpdated:
 		r.state.Phase = "Working"
 		if ev.Pending == 0 {
@@ -303,7 +308,10 @@ func (r *Run) Complete(result string, runErr error) error {
 		r.state.Activity = "Finished"
 	}
 	// Retire temporary plan/tool details when the result replaces the card.
-	terminal := Render(State{Phase: r.state.Phase})
+	terminal := ""
+	if r.state.Phase == "Stopped" || r.state.Phase == "Failed" {
+		terminal = r.state.Phase
+	}
 	r.mu.Unlock()
 
 	err := r.reporter.Close()
@@ -318,15 +326,21 @@ func (r *Run) Complete(result string, runErr error) error {
 			final = "❌ " + runErr.Error() + "\n\n" + final
 		}
 	}
+	if terminal != "" {
+		if final != "" {
+			final = terminal + "\n\n" + final
+		} else {
+			final = terminal
+		}
+	}
+	if final == "" {
+		final = "No response returned."
+	}
 	r.refMu.Lock()
 	ref := r.ref
 	r.refMu.Unlock()
 	if ref.MessageID != "" {
-		finalCard := terminal
-		if final != "" {
-			finalCard += "\n\n" + final
-		}
-		updated, updateErr := r.surface.Update(ref, finalCard)
+		updated, updateErr := r.surface.Update(ref, final)
 		err = errors.Join(err, updateErr)
 		if updateErr == nil {
 			r.refMu.Lock()
@@ -390,71 +404,4 @@ func categoryFor(kind event.Kind) (channel.ProgressCategory, bool) {
 
 func oneLine(text string) string {
 	return strings.Join(strings.Fields(text), " ")
-}
-
-func toolActivity(name, args string, finished bool) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "tool"
-	}
-	if finished {
-		return fmt.Sprintf("Finished %s", name)
-	}
-	if name == "file_write" {
-		var data struct {
-			Path    string `json:"path"`
-			Content string `json:"content"`
-		}
-		if json.Unmarshal([]byte(args), &data) == nil && data.Path != "" {
-			return diffWrite(data.Path, data.Content)
-		}
-	}
-	if name == "file_edit" {
-		var data struct {
-			Path    string `json:"path"`
-			Search  string `json:"search"`
-			Replace string `json:"replace"`
-		}
-		if json.Unmarshal([]byte(args), &data) == nil && data.Path != "" {
-			return diffEdit(data.Path, data.Search, data.Replace)
-		}
-	}
-	return fmt.Sprintf("Running %s", name)
-}
-
-func diffWrite(path, content string) string {
-	const maxLines = 30
-	lines := strings.Split(content, "\n")
-	var b strings.Builder
-	fmt.Fprintf(&b, "Writing %s", path)
-	for i, line := range lines {
-		if i >= maxLines {
-			fmt.Fprintf(&b, "\n… %d more lines", len(lines)-maxLines)
-			break
-		}
-		fmt.Fprintf(&b, "\n+ %s", line)
-	}
-	return b.String()
-}
-
-func diffEdit(path, oldText, newText string) string {
-	const maxLines = 15
-	oldLines, newLines := strings.Split(oldText, "\n"), strings.Split(newText, "\n")
-	var b strings.Builder
-	fmt.Fprintf(&b, "Editing %s", path)
-	for i, line := range oldLines {
-		if i >= maxLines {
-			fmt.Fprintf(&b, "\n… %d more removed lines", len(oldLines)-maxLines)
-			break
-		}
-		fmt.Fprintf(&b, "\n- %s", line)
-	}
-	for i, line := range newLines {
-		if i >= maxLines {
-			fmt.Fprintf(&b, "\n… %d more added lines", len(newLines)-maxLines)
-			break
-		}
-		fmt.Fprintf(&b, "\n+ %s", line)
-	}
-	return b.String()
 }

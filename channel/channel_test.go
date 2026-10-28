@@ -31,6 +31,13 @@ func TestMarkdownToHTMLEscapesCodeAndFormatsCommonMarkdown(t *testing.T) {
 	}
 }
 
+func TestMarkdownLongFenceKeepsToolContentLiteral(t *testing.T) {
+	got := markdownToHTML("````\ncontent: example\n```\n<script>\n```\n````\n**next tool**")
+	if strings.Count(got, "<pre><code>") != 1 || !strings.Contains(got, "```\n&lt;script&gt;\n```") || !strings.Contains(got, "<strong>next tool</strong>") {
+		t.Fatalf("tool content broke its enclosing code block: %s", got)
+	}
+}
+
 type testChannel struct {
 	name      string
 	startErr  error

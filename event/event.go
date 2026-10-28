@@ -26,6 +26,7 @@ const (
 
 type Event struct {
 	Kind      Kind
+	CallID    string // opaque invocation identity; optional for legacy producers
 	Name      string
 	Text      string
 	Arguments string // redacted tool arguments; never raw credential substitutions

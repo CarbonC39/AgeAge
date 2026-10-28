@@ -12,11 +12,14 @@ func markdownToHTML(md string) string {
 	lines := strings.Split(md, "\n")
 	var result []string
 	inCodeBlock := false
+	codeFenceLength := 0
 	inList := false
 
 	for _, line := range lines {
-		// Code blocks (``` ... ```)
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+		// Longer fences allow tool arguments to contain literal triple backticks.
+		trimmedFence := strings.TrimSpace(line)
+		fenceLength := len(trimmedFence) - len(strings.TrimLeft(trimmedFence, "`"))
+		if fenceLength >= 3 && (!inCodeBlock || fenceLength >= codeFenceLength && strings.TrimSpace(trimmedFence[fenceLength:]) == "") {
 			if inCodeBlock {
 				result = append(result, "</code></pre>")
 				inCodeBlock = false
@@ -27,6 +30,7 @@ func markdownToHTML(md string) string {
 				}
 				result = append(result, "<pre><code>")
 				inCodeBlock = true
+				codeFenceLength = fenceLength
 			}
 			continue
 		}

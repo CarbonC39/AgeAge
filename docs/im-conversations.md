@@ -18,7 +18,8 @@ CLI callbacks continue to work independently of this presentation layer.
   Agent callbacks expose these events alongside the legacy CLI callbacks.
 - `rendering.Run` applies notification policy, renders structured state, throttles
   updates and owns final delivery. An editable surface uses one status message;
-  completion replaces it with a compact terminal heading and the full result.
+  completion replaces it with the full result, without a generic success heading.
+  Failed and stopped runs retain an explicit outcome label.
   Failed or unavailable edits send a replacement in the same conversation.
 - `im_runtime.go` wires sessions, tools, input routing and run presenters.
   `im_sessions.go` owns binding resolution and `im_session_commands.go` implements
@@ -105,7 +106,12 @@ run. Confirmation prompts remain visible, and each `ask_user` question and its
 waiting status are delivered once.
 
 The default balanced policy gives editable surfaces a single running status card
-and coalesces plans into it. Quiet mode omits intermediate cards but preserves
+and coalesces plans into it. Tool entries show the actual tool name and bounded,
+redacted parameter content in the same format for built-in and MCP tools. Active
+calls remain visible together; the latest four returned calls retain their
+parameters below them. Tool invocation IDs keep parallel same-name calls paired.
+Legacy completion events do not establish success, so history uses `Returned`
+rather than a success checkmark. Plans retain their line breaks. Quiet mode omits intermediate cards but preserves
 questions and final results. Explicit category filters still take precedence.
 Filtered events do not populate the state retained for later card updates.
 Long final results use native connector chunking rather than truncation.

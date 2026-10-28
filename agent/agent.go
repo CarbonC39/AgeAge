@@ -463,8 +463,6 @@ func (a *Agent) installEventCallbackBridge() {
 	askUser := a.Callbacks.AskUser
 	todoSend := a.Callbacks.TodoSend
 	todoEdit := a.Callbacks.TodoEdit
-	toolStart := a.Callbacks.ToolStart
-	toolEnd := a.Callbacks.ToolEnd
 	a.Callbacks.Notify = func(message string) {
 		eventFn(event.Event{Kind: event.Notification, Text: message, At: time.Now()})
 		if notify != nil {
@@ -490,26 +488,6 @@ func (a *Agent) installEventCallbackBridge() {
 			return todoEdit(msgID, text)
 		}
 		return nil
-	}
-	a.Callbacks.ToolStart = func(name, args string) {
-		kind := event.ToolStarted
-		if name == "delegate" || name == "escalate" {
-			kind = event.SubagentStarted
-		}
-		eventFn(event.Event{Kind: kind, Name: name, Arguments: args, At: time.Now()})
-		if toolStart != nil {
-			toolStart(name, args)
-		}
-	}
-	a.Callbacks.ToolEnd = func(name string) {
-		kind := event.ToolCompleted
-		if name == "delegate" || name == "escalate" {
-			kind = event.SubagentCompleted
-		}
-		eventFn(event.Event{Kind: kind, Name: name, At: time.Now()})
-		if toolEnd != nil {
-			toolEnd(name)
-		}
 	}
 }
 
@@ -995,10 +973,7 @@ func (a *Agent) runLoop(ctx context.Context, streamCb llm.StreamCallback, toolDe
 			execCtx := tools.WithUserInputHandler(ctx, func(reply UserInput) {
 				replies = append(replies, reply)
 			})
-			res, execErr := dispatcher.Execute(execCtx, tc.Function.Name, rawArgs, ToolDispatchHooks{
-				Start: a.Callbacks.ToolStart,
-				End:   a.Callbacks.ToolEnd,
-			})
+			res, execErr := dispatcher.Execute(execCtx, tc.Function.Name, rawArgs, a.toolEventHooks())
 			if a.Callbacks.ToolResult != nil {
 				a.Callbacks.ToolResult(tc.Function.Name, res)
 			}

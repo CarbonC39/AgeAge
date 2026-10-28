@@ -46,6 +46,9 @@ func TestAgentEmitsRunAndToolEventsAndKeepsLegacyCallbacks(t *testing.T) {
 	if events[0].At.IsZero() || events[len(events)-1].At.IsZero() {
 		t.Fatal("event timestamps were not assigned")
 	}
+	if events[2].CallID == "" || events[2].CallID != events[3].CallID {
+		t.Fatalf("tool invocation identity missing or mismatched: %#v", events)
+	}
 	if legacyStarts != 2 || legacyEnds != 2 {
 		t.Fatalf("legacy callbacks start=%d end=%d", legacyStarts, legacyEnds)
 	}

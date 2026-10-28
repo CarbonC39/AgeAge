@@ -26,7 +26,7 @@ func TestBalancedCardShowsWaitingThenResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := surface.updated[len(surface.updated)-1]
-	if !strings.Contains(last, "Working") || !strings.Contains(last, "Continuing with your answer") {
+	if !strings.Contains(last, "Continuing with your answer") {
 		t.Fatalf("card did not resume: %q", last)
 	}
 }
@@ -77,10 +77,10 @@ func TestBalancedCardTracksToolAndSubagentActivityInPlace(t *testing.T) {
 	}{
 		{event.Event{Kind: event.ModelStarted, Name: "router"}, "Understanding your request"},
 		{event.Event{Kind: event.ModelStarted}, "Thinking"},
-		{event.Event{Kind: event.ToolStarted, Name: "file_read"}, "Running file_read"},
-		{event.Event{Kind: event.ToolCompleted, Name: "file_read"}, "Finished file_read"},
-		{event.Event{Kind: event.SubagentStarted}, "Delegating work"},
-		{event.Event{Kind: event.SubagentCompleted}, "Sub-agent finished"},
+		{event.Event{Kind: event.ToolStarted, Name: "file_read"}, "**file_read**"},
+		{event.Event{Kind: event.ToolCompleted, Name: "file_read"}, "**file_read** · Returned"},
+		{event.Event{Kind: event.SubagentStarted}, "**subagent**"},
+		{event.Event{Kind: event.SubagentCompleted}, "**subagent** · Returned"},
 	} {
 		if err := run.Handle(step.ev); err != nil {
 			t.Fatal(err)

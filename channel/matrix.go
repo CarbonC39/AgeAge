@@ -38,6 +38,10 @@ type MatrixChannel struct {
 	typing                map[string]matrixTypingState
 	typingSeq             uint64
 	typingRefreshInterval time.Duration
+	ingressMu             sync.Mutex
+	followups             map[string]time.Time
+	dispatchMu            sync.Mutex
+	dispatchTails         map[string]chan struct{}
 }
 
 type matrixTypingState struct {
@@ -60,6 +64,8 @@ func NewMatrix(homeserver, userID, accessToken string, roomIDs []string, allowed
 		groupRooms:            make(map[string]bool),
 		typing:                make(map[string]matrixTypingState),
 		typingRefreshInterval: 20 * time.Second,
+		followups:             make(map[string]time.Time),
+		dispatchTails:         make(map[string]chan struct{}),
 	}
 }
 
@@ -284,17 +290,7 @@ func (m *MatrixChannel) Start(handler MessageHandler) error {
 				if !ok {
 					continue
 				}
-				go func(msg IncomingMessage) {
-					reply := handler(msg)
-					// Fallback for handlers that return a string instead of calling Respond.
-					if reply != "" {
-						if msg.ThreadID != "" {
-							_ = m.SendInThread(msg.ChannelID, msg.ThreadID, msg.ReplyTo, reply)
-						} else {
-							_ = m.Send(msg.ChannelID, reply)
-						}
-					}
-				}(incoming)
+				m.dispatch(incoming, handler)
 			}
 		}
 
@@ -316,6 +312,51 @@ func (m *MatrixChannel) Start(handler MessageHandler) error {
 			}
 		}
 	}
+}
+
+// dispatch starts a handler as soon as its predecessor has reserved the input,
+// while allowing the predecessor's agent run to continue in the background.
+func (m *MatrixChannel) dispatch(msg IncomingMessage, handler MessageHandler) {
+	key := msg.Target().BindingKey()
+	ready := make(chan struct{})
+	m.dispatchMu.Lock()
+	previous := m.dispatchTails[key]
+	m.dispatchTails[key] = ready
+	m.dispatchMu.Unlock()
+	go func() {
+		var once sync.Once
+		signal := func() {
+			once.Do(func() {
+				close(ready)
+				signalDispatchTail(m, key, ready)
+			})
+		}
+		defer signal()
+		if previous != nil {
+			select {
+			case <-previous:
+			case <-m.stopCh:
+				return
+			}
+		}
+		msg.Admitted = signal
+		reply := handler(msg)
+		if reply != "" {
+			if msg.ThreadID != "" {
+				_ = m.SendInThread(msg.ChannelID, msg.ThreadID, msg.ReplyTo, reply)
+			} else {
+				_ = m.Send(msg.ChannelID, reply)
+			}
+		}
+	}()
+}
+
+func signalDispatchTail(m *MatrixChannel, key string, tail chan struct{}) {
+	m.dispatchMu.Lock()
+	if m.dispatchTails[key] == tail {
+		delete(m.dispatchTails, key)
+	}
+	m.dispatchMu.Unlock()
 }
 
 // parseIncoming converts a Matrix room event into the shared channel message.
@@ -363,7 +404,36 @@ func (m *MatrixChannel) parseIncoming(roomID string, event matrixEvent) (Incomin
 			}
 		}
 	}
+	actualMention := mentioned
+	attachmentEvent := msgType == "m.image" || msgType == "m.file" || msgType == "m.audio" || msgType == "m.video"
 	botMentioned := !isGroup || threadID != "" || mentioned
+	followupKey := roomID + "\x00" + threadID + "\x00" + event.Sender
+	now := time.Now()
+	m.ingressMu.Lock()
+	for key, expires := range m.followups {
+		if !now.Before(expires) {
+			delete(m.followups, key)
+		}
+	}
+	if isGroup && attachmentEvent && !actualMention {
+		if expires, ok := m.followups[followupKey]; ok && now.Before(expires) {
+			botMentioned = true
+		}
+	}
+	if isGroup && msgType == "m.text" && actualMention {
+		if len(m.followups) >= 512 {
+			oldestKey := ""
+			var oldest time.Time
+			for key, expires := range m.followups {
+				if oldestKey == "" || expires.Before(oldest) {
+					oldestKey, oldest = key, expires
+				}
+			}
+			delete(m.followups, oldestKey)
+		}
+		m.followups[followupKey] = now.Add(15 * time.Second)
+	}
+	m.ingressMu.Unlock()
 	if mentioned {
 		body = strings.TrimSpace(strings.ReplaceAll(body, m.UserID, ""))
 	}
@@ -376,7 +446,7 @@ func (m *MatrixChannel) parseIncoming(roomID string, event matrixEvent) (Incomin
 		}
 		return m.Send(capturedRoomID, text)
 	}
-	if msgType == "m.image" || msgType == "m.file" || msgType == "m.audio" || msgType == "m.video" {
+	if attachmentEvent {
 		out.Attachments = append(out.Attachments, m.matrixAttachment(content, msgType))
 	}
 	return out, true

@@ -116,6 +116,15 @@ func newIMRuntime(factory *agent.AgentFactory, channelsByType map[string]channel
 		return text
 	}
 	handler := func(msg channel.IncomingMessage) string {
+		var admitted sync.Once
+		admit := func() {
+			admitted.Do(func() {
+				if msg.Admitted != nil {
+					msg.Admitted()
+				}
+			})
+		}
+		defer admit()
 		target := msg.Target()
 		surface := surfaceFor(target)
 		chatKey := target.BindingKey()
@@ -176,6 +185,7 @@ func newIMRuntime(factory *agent.AgentFactory, channelsByType map[string]channel
 		// stop and session abort bypass the per-chat mutex (which may be held by
 		// the agent). Both are exact channel-aware command matches.
 		if cmd.is("stop") && cmd.Args == "" || cmd.is("session") && strings.EqualFold(cmd.Args, "abort") {
+			admit()
 			pendingSession := sessions.Current(target)
 			agentMu.Lock()
 			if pendingSession != "" {
@@ -241,6 +251,7 @@ func newIMRuntime(factory *agent.AgentFactory, channelsByType map[string]channel
 			if waitingAgent != nil {
 				tmp = waitingAgent.TmpManager()
 			}
+			admit()
 			_, reply := answerPendingIMInput(context.Background(), msg, scope, factory.UserInputMgr, factory.Config, tmp)
 			return respond(msg, reply)
 		}
@@ -295,6 +306,7 @@ func newIMRuntime(factory *agent.AgentFactory, channelsByType map[string]channel
 				run, owner := sm.ClaimRun(context.Background(), sessionID)
 				admission.Unlock()
 				if owner {
+					admit()
 					runHandle = run
 					defer run.Close()
 					break
@@ -304,6 +316,7 @@ func newIMRuntime(factory *agent.AgentFactory, channelsByType map[string]channel
 				}
 				var warningReply string
 				accepted := run.Prepare(func(ctx context.Context) agent.UserInput {
+					admit()
 					input := normalizeIMInput(ctx, msg, factory.Config, ag.TmpManager())
 					warningReply = imInputWarnings(input)
 					return input

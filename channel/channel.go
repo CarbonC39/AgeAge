@@ -22,6 +22,9 @@ type IncomingMessage struct {
 	ThreadID     string // Thread/topic ID within the channel; empty if not in a thread
 	IsGroupChat  bool   // True if the message came from a multi-user room (not a DM)
 	BotMentioned bool   // True if the bot was @mentioned or the message is a reply to the bot
+	// Admitted is called once the runtime has reserved or queued this input.
+	// Channels may use it to preserve ingress order without waiting for a run.
+	Admitted func()
 
 	// Respond, when set, is called by the handler to send a reply via the
 	// correct channel-specific path (e.g. inside a Matrix thread). When nil,

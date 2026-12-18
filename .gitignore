@@ -1,6 +1,6 @@
 workspace/*
 *.exe
 *.exe~
-ageage
+/ageage
 .ageage
 .claude/*

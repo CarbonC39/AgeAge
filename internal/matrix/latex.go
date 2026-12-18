@@ -1,0 +1,151 @@
+package matrix
+
+import "strings"
+
+// ConvertLatex replaces common inline LaTeX math commands of the form $\cmd$
+// with readable Unicode symbols. Arbitrary inline math ($...$) and dollar
+// amounts (such as "$100") are left untouched.
+func ConvertLatex(s string) string {
+	if !strings.Contains(s, `$\`) {
+		return s
+	}
+	return latexReplacer.Replace(s)
+}
+
+var latexReplacer = strings.NewReplacer(
+	// Arrows
+	`$\leftrightarrow$`, `↔`,
+	`$\Leftrightarrow$`, `⇔`,
+	`$\rightarrow$`, `→`,
+	`$\leftarrow$`, `←`,
+	`$\Rightarrow$`, `⇒`,
+	`$\Leftarrow$`, `⇐`,
+	`$\uparrow$`, `↑`,
+	`$\downarrow$`, `↓`,
+	`$\nearrow$`, `↗`,
+	`$\searrow$`, `↘`,
+	`$\nwarrow$`, `↖`,
+	`$\swarrow$`, `↙`,
+	`$\mapsto$`, `↦`,
+	`$\to$`, `→`,
+	`$\gets$`, `←`,
+
+	// Comparison
+	`$\approx$`, `≈`,
+	`$\simeq$`, `≃`,
+	`$\sim$`, `∼`,
+	`$\cong$`, `≅`,
+	`$\equiv$`, `≡`,
+	`$\neq$`, `≠`,
+	`$\ne$`, `≠`,
+	`$\geq$`, `≥`,
+	`$\ge$`, `≥`,
+	`$\leq$`, `≤`,
+	`$\le$`, `≤`,
+	`$\gg$`, `≫`,
+	`$\ll$`, `≪`,
+	`$\propto$`, `∝`,
+
+	// Arithmetic and calculus
+	`$\times$`, `×`,
+	`$\div$`, `÷`,
+	`$\cdot$`, `·`,
+	`$\pm$`, `±`,
+	`$\mp$`, `∓`,
+	`$\infty$`, `∞`,
+	`$\partial$`, `∂`,
+	`$\nabla$`, `∇`,
+	`$\sqrt{}$`, `√`,
+	`$\circ$`, `∘`,
+	`$\sum$`, `∑`,
+	`$\prod$`, `∏`,
+	`$\int$`, `∫`,
+	`$\iint$`, `∬`,
+	`$\iiint$`, `∭`,
+
+	// Sets and logic
+	`$\subseteq$`, `⊆`,
+	`$\supseteq$`, `⊇`,
+	`$\subset$`, `⊂`,
+	`$\supset$`, `⊃`,
+	`$\notin$`, `∉`,
+	`$\in$`, `∈`,
+	`$\cup$`, `∪`,
+	`$\cap$`, `∩`,
+	`$\emptyset$`, `∅`,
+	`$\varnothing$`, `∅`,
+	`$\forall$`, `∀`,
+	`$\exists$`, `∃`,
+	`$\nexists$`, `∄`,
+	`$\lnot$`, `¬`,
+	`$\neg$`, `¬`,
+	`$\wedge$`, `∧`,
+	`$\land$`, `∧`,
+	`$\vee$`, `∨`,
+	`$\lor$`, `∨`,
+	`$\oplus$`, `⊕`,
+	`$\otimes$`, `⊗`,
+
+	// Greek uppercase
+	`$\Gamma$`, `Γ`,
+	`$\Delta$`, `Δ`,
+	`$\Theta$`, `Θ`,
+	`$\Lambda$`, `Λ`,
+	`$\Xi$`, `Ξ`,
+	`$\Pi$`, `Π`,
+	`$\Sigma$`, `Σ`,
+	`$\Upsilon$`, `Υ`,
+	`$\Phi$`, `Φ`,
+	`$\Psi$`, `Ψ`,
+	`$\Omega$`, `Ω`,
+
+	// Greek lowercase
+	`$\alpha$`, `α`,
+	`$\beta$`, `β`,
+	`$\gamma$`, `γ`,
+	`$\delta$`, `δ`,
+	`$\varepsilon$`, `ε`,
+	`$\epsilon$`, `ε`,
+	`$\zeta$`, `ζ`,
+	`$\eta$`, `η`,
+	`$\theta$`, `θ`,
+	`$\vartheta$`, `θ`,
+	`$\iota$`, `ι`,
+	`$\kappa$`, `κ`,
+	`$\lambda$`, `λ`,
+	`$\mu$`, `μ`,
+	`$\nu$`, `ν`,
+	`$\xi$`, `ξ`,
+	`$\pi$`, `π`,
+	`$\varpi$`, `ϖ`,
+	`$\rho$`, `ρ`,
+	`$\varrho$`, `ϱ`,
+	`$\sigma$`, `σ`,
+	`$\varsigma$`, `ς`,
+	`$\tau$`, `τ`,
+	`$\upsilon$`, `υ`,
+	`$\varphi$`, `φ`,
+	`$\phi$`, `φ`,
+	`$\chi$`, `χ`,
+	`$\psi$`, `ψ`,
+	`$\omega$`, `ω`,
+
+	// Misc symbols
+	`$\ell$`, `ℓ`,
+	`$\hbar$`, `ℏ`,
+	`$\Re$`, `ℜ`,
+	`$\Im$`, `ℑ`,
+	`$\aleph$`, `ℵ`,
+	`$\dagger$`, `†`,
+	`$\ddagger$`, `‡`,
+	`$\star$`, `⋆`,
+	`$\bullet$`, `•`,
+	`$\cdots$`, `⋯`,
+	`$\ldots$`, `…`,
+	`$\dots$`, `…`,
+	`$\therefore$`, `∴`,
+	`$\because$`, `∵`,
+	`$\angle$`, `∠`,
+	`$\perp$`, `⊥`,
+	`$\parallel$`, `∥`,
+)

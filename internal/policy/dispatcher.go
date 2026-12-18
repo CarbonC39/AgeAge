@@ -1,0 +1,460 @@
+package policy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bmatcuk/doublestar/v4"
+)
+
+type Config struct {
+	PolicyVersion    string
+	IsCurrent        func() bool
+	RO, RW           []string
+	HomeDir, WorkDir string
+	ConfigDir        string
+	ProtectedPaths   []string
+	DenyNetwork      bool
+	Rules            []Rule
+	PathFields       map[string][]PathField
+	VirtualRead      func(workDir, path string) bool
+	ParseArgs        func(string) (json.RawMessage, error)
+	Approvals        *ApprovalManager
+	SendApproval     func(context.Context, ApprovalRequest) (eventID string, err error)
+	ApprovalTimeout  time.Duration
+	Credentials      []CredentialRule
+	LookupCredential func(context.Context, string) (string, error)
+	Scrub            ScrubFunc
+}
+
+// DispatchRequest carries the trusted caller scope and untrusted tool arguments.
+// Nil tool sets are unrestricted. Empty non-nil sets permit no tools.
+type DispatchRequest struct {
+	Tool, Args                                     string
+	RoomID, ThreadID, SessionID, RunID, ApproverID string
+	AllowedTools, ParentTools                      []string
+	Unattended, Cron                               bool
+}
+
+type ToolDispatcher struct {
+	mu     sync.RWMutex
+	config *Config
+	tools  map[string]Tool
+}
+
+func NewToolDispatcher(cfg Config, tools ...Tool) (*ToolDispatcher, error) {
+	d := &ToolDispatcher{tools: make(map[string]Tool, len(tools))}
+	for _, tool := range tools {
+		if tool == nil || tool.Name() == "" {
+			return nil, errors.New("registered tools must have a name")
+		}
+		name := tool.Name()
+		if _, exists := d.tools[name]; exists {
+			return nil, fmt.Errorf("duplicate tool %q", name)
+		}
+		d.tools[name] = tool
+	}
+	if err := d.UpdatePolicy(cfg); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// UpdatePolicy publishes a validated snapshot and revokes the previous version.
+func (d *ToolDispatcher) UpdatePolicy(cfg Config) error {
+	if err := prepareConfig(&cfg); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if previous := d.config; previous != nil {
+		if previous.PolicyVersion == cfg.PolicyVersion {
+			return errors.New("updated policy requires a new version")
+		}
+		if previous.Approvals != nil {
+			previous.Approvals.RevokeForPolicyVersion(previous.PolicyVersion)
+		}
+	}
+	d.config = &cfg
+	return nil
+}
+
+func prepareConfig(cfg *Config) error {
+	if cfg.PolicyVersion == "" || cfg.ParseArgs == nil {
+		return errors.New("policy version and argument parser are required")
+	}
+	if cfg.HomeDir == "" {
+		cfg.HomeDir, _ = os.UserHomeDir()
+	}
+	if cfg.WorkDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("resolve policy working directory: %w", err)
+		}
+		cfg.WorkDir = cwd
+	}
+	if !filepath.IsAbs(cfg.WorkDir) || (cfg.HomeDir != "" && !filepath.IsAbs(cfg.HomeDir)) {
+		return errors.New("policy working directory and home must be absolute")
+	}
+	for _, roots := range []*[]string{&cfg.RO, &cfg.RW, &cfg.ProtectedPaths} {
+		*roots = slices.Clone(*roots)
+		for index, root := range *roots {
+			expanded := expandHome(root, cfg.HomeDir)
+			if !filepath.IsAbs(expanded) {
+				return errors.New("policy mount and protected paths must be absolute")
+			}
+			canonical, err := resolvePath(filepath.Clean(expanded))
+			if err != nil {
+				return fmt.Errorf("resolve policy path %q: %w", root, err)
+			}
+			(*roots)[index] = canonical
+		}
+	}
+	if cfg.ConfigDir != "" {
+		path := expandHome(cfg.ConfigDir, cfg.HomeDir)
+		if !filepath.IsAbs(path) {
+			return errors.New("policy config directory must be absolute")
+		}
+		resolved, err := resolvePath(filepath.Clean(path))
+		if err != nil {
+			return fmt.Errorf("resolve policy config directory: %w", err)
+		}
+		cfg.ConfigDir = resolved
+	}
+	cfg.Rules = slices.Clone(cfg.Rules)
+	for i := range cfg.Rules {
+		rule := &cfg.Rules[i]
+		if rule.Action != Allow && rule.Action != Ask && rule.Action != Deny {
+			return fmt.Errorf("invalid action in permission rule %d", i+1)
+		}
+		if rule.Risk != "" && rule.Risk != string(Low) && rule.Risk != string(Medium) && rule.Risk != string(High) {
+			return fmt.Errorf("invalid risk in permission rule %d", i+1)
+		}
+		rule.Path = expandHome(rule.Path, cfg.HomeDir)
+		for _, pattern := range []string{rule.Tool, rule.Path, rule.Command} {
+			if !doublestar.ValidatePattern(pattern) {
+				return fmt.Errorf("invalid glob in permission rule %d", i+1)
+			}
+		}
+		if rule.ReadOnly != nil {
+			readOnly := *rule.ReadOnly
+			rule.ReadOnly = &readOnly
+		}
+	}
+	cfg.PathFields = maps.Clone(cfg.PathFields)
+	for name, fields := range cfg.PathFields {
+		cfg.PathFields[name] = slices.Clone(fields)
+	}
+	cfg.Credentials = slices.Clone(cfg.Credentials)
+	if cfg.ApprovalTimeout <= 0 {
+		cfg.ApprovalTimeout = 2 * time.Minute
+	}
+	return nil
+}
+
+func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (result ToolResult, err error) {
+	d.mu.RLock()
+	cfg := d.config
+	d.mu.RUnlock()
+	var secretValues []string
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = failure(Internal, "Tool execution failed unexpectedly.")
+			result = ToolResult{}
+		}
+		result, err = scrubResult(result, err, cfg.Scrub, secretValues)
+	}()
+
+	if cfg.IsCurrent != nil && !cfg.IsCurrent() {
+		return ToolResult{}, failure(ApprovalDenied, "Policy changed before execution.")
+	}
+	tool, ok := d.tools[req.Tool]
+	if !ok {
+		return ToolResult{}, failure(NotFound, "Tool is unavailable.")
+	}
+	meta := tool.Meta()
+	classifier, composite := tool.(ActionClassifier)
+
+	// 1. Check the instance ceiling against any already-decodable path arguments.
+	if cfg.DenyNetwork && meta.Network {
+		return ToolResult{}, failure(NetworkBlocked, "The instance blocks network access.")
+	}
+	if preview, previewErr := decodeObject(json.RawMessage(req.Args)); previewErr == nil {
+		paths, err := cfg.localPaths(req.Tool, preview)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		if !composite && !cfg.allowPaths(paths, meta) {
+			return ToolResult{}, failure(PermissionDenied, "The operation requires a writable mount.")
+		}
+	}
+
+	// 2. Evaluate the caller and parent tool sets.
+	if (req.AllowedTools != nil && !slices.Contains(req.AllowedTools, req.Tool)) ||
+		(req.ParentTools != nil && !slices.Contains(req.ParentTools, req.Tool)) ||
+		(req.Cron && strings.HasPrefix(req.Tool, "cron_")) {
+		return ToolResult{}, failure(PermissionDenied, "Tool is outside the caller's authorized tool set.")
+	}
+
+	// 3. Repair and canonicalize arguments before hashing them.
+	raw, err := cfg.ParseArgs(req.Args)
+	if err != nil {
+		return ToolResult{}, failure(InvalidArgs, "Tool arguments are invalid JSON.")
+	}
+	args, err := decodeObject(raw)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	paths, err := cfg.localPaths(req.Tool, args)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	for _, path := range paths {
+		args[path.field.Name] = path.path
+	}
+	canonical, err := json.Marshal(args)
+	if err != nil {
+		return ToolResult{}, failure(InvalidArgs, "Tool arguments could not be canonicalized.")
+	}
+	sum := sha256.Sum256(canonical)
+	hash := hex.EncodeToString(sum[:])
+
+	// 4. Classify the concrete operation and enforce the remaining ceiling checks.
+	info := ActionInfo{Meta: meta, ActionKey: req.Tool, ActionLabel: req.Tool}
+	command, _ := args["command"].(string)
+	if composite {
+		info, err = classifier.ClassifyAction(slices.Clone(canonical))
+		if err != nil {
+			return ToolResult{}, err
+		}
+		if info.ActionKey == "" {
+			return ToolResult{}, failure(Internal, "Tool classifier omitted its action key.")
+		}
+		info.ActionKey = req.Tool + "/" + info.ActionKey
+		info.Meta.UntrustedMCP = info.Meta.UntrustedMCP || meta.UntrustedMCP
+	}
+	info.Meta.Name = req.Tool
+	if info.Meta.Risk == "" {
+		if req.Tool == "bash" {
+			info.Meta.Risk = High
+		} else {
+			info.Meta.Risk = Medium
+		}
+	}
+	if info.ActionLabel == "" {
+		info.ActionLabel = info.ActionKey
+	}
+	if info.CanonicalScope == "" {
+		switch {
+		case command != "":
+			info.CanonicalScope = hash
+		case len(paths) == 1:
+			info.CanonicalScope = paths[0].path
+		}
+	}
+	if info.Summary == "" {
+		switch {
+		case command != "":
+			info.Summary = command
+		case len(paths) == 1:
+			info.Summary = paths[0].path
+		default:
+			info.Summary = info.ActionLabel
+		}
+	}
+	if cfg.DenyNetwork && (info.Meta.Network || info.CrossDomain) {
+		return ToolResult{}, failure(NetworkBlocked, "The instance blocks network access.")
+	}
+	if !cfg.allowPaths(paths, info.Meta) {
+		return ToolResult{}, failure(PermissionDenied, "The operation requires a writable mount.")
+	}
+	hasCredentials := containsCredentialReference(args)
+	info.Meta.SensitiveData = info.Meta.SensitiveData || hasCredentials
+
+	// 5. Evaluate the first matching permission rule.
+	action := cfg.evaluate(info, paths, command)
+	if action == Deny {
+		return ToolResult{}, failure(PermissionDenied, "The instance policy denies this operation.")
+	}
+
+	// 6. Resolve an interactive approval if required.
+	if action == Ask {
+		approval := ApprovalRequest{
+			RoomID: req.RoomID, ThreadID: req.ThreadID, SessionID: req.SessionID, RunID: req.RunID,
+			ApproverID: req.ApproverID, PolicyVersion: cfg.PolicyVersion, Tool: req.Tool,
+			ActionKey: info.ActionKey, ActionLabel: info.ActionLabel, CanonicalScope: info.CanonicalScope,
+			ArgsHash: hash, Summary: info.Summary,
+			AllowAlways: !hasCredentials && !info.Meta.SensitiveData && !info.CrossDomain &&
+				!(req.Tool == "bash" && info.Meta.Risk == High),
+		}
+		if err := d.approve(ctx, cfg, req, approval); err != nil {
+			return ToolResult{}, err
+		}
+	}
+	if err := d.checkCurrent(ctx, cfg, req.Tool, args, paths, info.Meta); err != nil {
+		return ToolResult{}, err
+	}
+
+	// 7. Substitute credentials only into explicitly authorized fields.
+	if hasCredentials {
+		canonical, secretValues, err = cfg.injectCredentials(ctx, info, args)
+		if err != nil {
+			return ToolResult{}, err
+		}
+	}
+
+	// 8. Execute with a deadline. The deferred scrub covers results and errors.
+	if err := d.checkCurrent(ctx, cfg, req.Tool, args, paths, info.Meta); err != nil {
+		return ToolResult{}, err
+	}
+	if action == Ask && !cfg.Approvals.isApprover(req.ApproverID) {
+		return ToolResult{}, failure(ApprovalDenied, "The designated approver is no longer authorized.")
+	}
+	timeout := info.Meta.Timeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err = tool.Execute(ctx, canonical)
+	if ctx.Err() != nil {
+		return ToolResult{}, contextFailure(ctx.Err())
+	}
+	return result, err
+}
+
+func (cfg Config) allowPaths(paths []checkedPath, meta ToolMeta) bool {
+	for _, path := range paths {
+		if !meta.ReadOnly && !path.field.ReadOnly && !cfg.writable(path.path) {
+			return false
+		}
+	}
+	return true
+}
+
+func (cfg Config) evaluate(info ActionInfo, paths []checkedPath, command string) Action {
+	meta := info.Meta
+	for _, rule := range cfg.Rules {
+		if !match(rule.Tool, meta.Name) || !match(rule.Command, command) ||
+			(rule.Risk != "" && rule.Risk != string(meta.Risk)) ||
+			(rule.ReadOnly != nil && *rule.ReadOnly != meta.ReadOnly) {
+			continue
+		}
+		if rule.Path != "" {
+			if len(paths) == 0 || !allPathsMatch(rule.Path, paths) {
+				continue
+			}
+		}
+		if meta.UntrustedMCP && rule.Action == Allow {
+			return Ask
+		}
+		return rule.Action
+	}
+	if (meta.ReadOnly || meta.Name == "ask_user") && !meta.Network && !meta.SensitiveData && !meta.UntrustedMCP &&
+		!info.CrossDomain && meta.Name != "bash" {
+		return Allow
+	}
+	return Ask
+}
+
+func match(pattern, value string) bool {
+	if pattern == "" {
+		return true
+	}
+	ok, _ := doublestar.Match(pattern, filepath.ToSlash(value))
+	return ok
+}
+
+func allPathsMatch(pattern string, paths []checkedPath) bool {
+	for _, path := range paths {
+		if !match(pattern, path.path) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch DispatchRequest, req ApprovalRequest) error {
+	if dispatch.Unattended || dispatch.Cron {
+		return failure(ApprovalDenied, "This operation requires approval and the run is unattended.")
+	}
+	manager := cfg.Approvals
+	if manager == nil || cfg.SendApproval == nil {
+		return failure(ApprovalDenied, "This operation requires an interactive approver.")
+	}
+	d.mu.RLock()
+	if d.config != cfg {
+		d.mu.RUnlock()
+		return failure(ApprovalDenied, "Policy changed before approval.")
+	}
+	if manager.HasGrant(req) {
+		d.mu.RUnlock()
+		return nil
+	}
+	registered, err := manager.Register(req)
+	d.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	defer manager.RevokeByID(registered.RequestID)
+	waitCtx, cancel := context.WithTimeout(ctx, cfg.ApprovalTimeout)
+	defer cancel()
+	card := registered
+	if cfg.Scrub != nil {
+		card.Summary = cfg.Scrub(card.Summary)
+		card.ActionLabel = cfg.Scrub(card.ActionLabel)
+		card.CanonicalScope = cfg.Scrub(card.CanonicalScope)
+	}
+	eventID, err := cfg.SendApproval(waitCtx, card)
+	if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+		return failure(ApprovalTimeout, "Approval request timed out.")
+	}
+	if err != nil || waitCtx.Err() != nil {
+		return failure(ApprovalDenied, "Could not deliver the approval card.")
+	}
+	if err := manager.BindEvent(registered, eventID); err != nil {
+		return err
+	}
+	return manager.Await(waitCtx, registered)
+}
+
+func (d *ToolDispatcher) checkCurrent(ctx context.Context, cfg *Config, tool string, args map[string]any, original []checkedPath, meta ToolMeta) error {
+	if err := ctx.Err(); err != nil {
+		return contextFailure(err)
+	}
+	paths, err := cfg.localPaths(tool, args)
+	if err != nil || !slices.Equal(paths, original) || !cfg.allowPaths(paths, meta) {
+		return failure(PermissionDenied, "The filesystem boundary changed before execution.")
+	}
+	d.mu.RLock()
+	current := d.config == cfg
+	d.mu.RUnlock()
+	if !current || (cfg.IsCurrent != nil && !cfg.IsCurrent()) {
+		return failure(ApprovalDenied, "Policy changed before execution.")
+	}
+	return nil
+}
+
+func contextFailure(err error) *ErrorEnvelope {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &ErrorEnvelope{Category: Timeout, Retryable: true, Message: "Tool execution timed out."}
+	}
+	return failure(Timeout, "Tool execution was canceled.")
+}
+
+func (m *ApprovalManager) isApprover(user string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.users[user]
+}

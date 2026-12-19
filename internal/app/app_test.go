@@ -519,10 +519,14 @@ func TestWireVaultCredentialsAndMemoryPreload(t *testing.T) {
 	defer s.close()
 	must(t, app.wire(s, nil))
 	packs := app.builtinPacks(s, nil)
+	var hasRead bool
 	for _, tool := range packs["memory"].Tools {
 		if tool.Name() == "memory_read" {
-			t.Fatal("preload exposed memory_read")
+			hasRead = true
 		}
+	}
+	if !hasRead {
+		t.Fatal("preload mode must still expose memory_read for live inspection")
 	}
 	search := packs["web"].Tools[0].(policy.ActionClassifier)
 	info, err := search.ClassifyAction(json.RawMessage(`{"query":"test","api_key":"{{cred:search}}"}`))

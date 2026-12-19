@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,18 +36,24 @@ type fileReadArgs struct {
 	MaxBytes  int    `json:"max_bytes"`
 }
 
-const docsPrefix = ".ageage/docs/"
 const attachmentPrefix = "attachment:"
 
-func virtualDoc(roots *RootSet, path string) (string, bool) {
-	if name, ok := strings.CutPrefix(filepath.ToSlash(path), docsPrefix); ok {
+func virtualDoc(roots *RootSet, raw string) (string, bool) {
+	cleaned := stdpath.Clean(filepath.ToSlash(raw))
+	if name, ok := strings.CutPrefix(cleaned, docs.Prefix); ok {
 		return name, true
 	}
-	if roots == nil {
+	if cleaned == strings.TrimSuffix(docs.Prefix, "/") {
+		return "", true
+	}
+	if roots == nil || roots.workDir == "" {
 		return "", false
 	}
-	prefix := filepath.ToSlash(filepath.Join(roots.workDir, ".ageage", "docs")) + "/"
-	return strings.CutPrefix(filepath.ToSlash(path), prefix)
+	rootDocs := stdpath.Clean(filepath.ToSlash(filepath.Join(roots.workDir, ".ageage", "docs")))
+	if cleaned == rootDocs {
+		return "", true
+	}
+	return strings.CutPrefix(cleaned, rootDocs+"/")
 }
 
 func NewFileRead(options FileReadOptions) policy.Tool {
@@ -62,8 +69,10 @@ func NewFileRead(options FileReadOptions) policy.Tool {
 				return options.read(ctx, args)
 			}},
 		classify: func(args fileReadArgs) (policy.ActionInfo, error) {
-			if _, ok := virtualDoc(options.Roots, args.Path); ok {
-				return action(meta, "document", args.Path, args.Path), nil
+			if name, ok := virtualDoc(options.Roots, args.Path); ok {
+				if _, exists := docs.Read(name); exists {
+					return action(meta, "document", docs.Prefix+name, docs.Prefix+name), nil
+				}
 			}
 			return classifyPath(meta, options.Roots, "read", args.Path, false, true, "")
 		},
@@ -124,7 +133,7 @@ func (o FileReadOptions) read(ctx context.Context, args fileReadArgs) (policy.To
 	if name, virtual := virtualDoc(o.Roots, args.Path); virtual {
 		doc, ok := docs.Read(name)
 		if !ok {
-			return policy.ToolResult{}, fail(policy.NotFound, "Runtime document not found.")
+			return policy.ToolResult{}, fail(policy.NotFound, "Runtime document not found. Available: "+strings.Join(docs.Paths(), ", "))
 		}
 		return o.textPage(ctx, strings.NewReader(doc), int64(len(doc)), args)
 	}
@@ -411,10 +420,14 @@ func editText(ctx context.Context, old string, args fileEditArgs) (string, strin
 	return updated, fmt.Sprintf("Replaced %d occurrence(s).\n%s", count, page.body), nil
 }
 
-// IsVirtualDoc identifies the read-only embedded document namespace.
-func IsVirtualDoc(workDir, path string) bool {
-	_, ok := virtualDoc(&RootSet{workDir: workDir}, path)
-	return ok
+// IsVirtualDoc matches paths strictly belonging to the embedded document set.
+func IsVirtualDoc(workDir, p string) bool {
+	name, ok := virtualDoc(&RootSet{workDir: workDir}, p)
+	if !ok {
+		return false
+	}
+	_, exists := docs.Read(name)
+	return exists
 }
 
 func NewFileDelete(roots *RootSet) policy.Tool {

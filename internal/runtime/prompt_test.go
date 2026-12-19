@@ -21,7 +21,6 @@ func sampleSnapshot() PromptSnapshot {
 	return PromptSnapshot{
 		Soul:           "You are concise, calm, and thorough.",
 		Agent:          "Prefer factual answers backed by tool output.",
-		InstanceName:   "personal",
 		SandboxSummary: "bwrap (fail-closed, network=allow)",
 		AlwaysPacks:    []string{"web", "fs", "bash", "memory", "send_file"},
 		RWRoots:        []string{"$DATA/ext/skills", "~/notes"},
@@ -34,7 +33,6 @@ func sampleSnapshot() PromptSnapshot {
 		},
 		MemoryMD:      "- User prefers metric units.\n- Primary repo is ~/projects/ref.",
 		MemoryPreload: true,
-		DocsNames:     []string{"workflow.md", "runtime.md", "troubleshooting.md"},
 	}
 }
 
@@ -43,7 +41,6 @@ func TestBuildStaticSystemPromptDeterministic(t *testing.T) {
 	b := sampleSnapshot()
 	b.AlwaysPacks = []string{"send_file", "memory", "bash", "fs", "web"}
 	b.RWRoots = []string{"~/notes", "$DATA/ext/skills"}
-	b.DocsNames = []string{"troubleshooting.md", "workflow.md", "runtime.md"}
 	b.Packs = []PackIndexEntry{
 		{Kind: "pack", Name: "browser", Description: "Headless Chromium automation"},
 		{Kind: "workflow", Name: "digest", Description: "Daily notes digest"},
@@ -67,9 +64,9 @@ func TestBuildStaticSystemPromptDeterministic(t *testing.T) {
 
 	// Verify exact section order.
 	headings := []string{
-		"# Identity & Directives",
-		"# Core Rules",
-		"# Self-Awareness & Runtime Boundary",
+		a.Soul,
+		a.Agent,
+		"# AgeAge Runtime",
 		"# Available Packs Index",
 		"# Long-Term Memory",
 	}
@@ -77,38 +74,52 @@ func TestBuildStaticSystemPromptDeterministic(t *testing.T) {
 	for _, h := range headings {
 		idx := strings.Index(outA, h)
 		if idx < 0 {
-			t.Fatalf("missing heading %q in prompt:\n%s", h, outA)
+			t.Fatalf("missing section %q in prompt:\n%s", h, outA)
 		}
 		if idx <= prev {
-			t.Fatalf("heading %q out of order at index %d (prev %d)", h, idx, prev)
+			t.Fatalf("section %q out of order at index %d (prev %d)", h, idx, prev)
 		}
 		prev = idx
 	}
 
-	// Verify self-awareness boundary details.
+	// Verify framework overview & self-troubleshooting details.
 	required := []string{
-		"Instance: personal",
-		"Sandbox: bwrap (fail-closed, network=allow)",
+		"Environment: sandbox=bwrap (fail-closed, network=allow); rw=$DATA/ext/skills, ~/notes; ro=~/projects/ref.",
 		".ageage/docs/runtime.md",
 		".ageage/docs/workflow.md",
 		".ageage/docs/troubleshooting.md",
-		"ext/workflows/*.star",
+		"$DATA/ext/skills/<name>.md",
+		"memory_read",
 		"!reload",
 		"attachment:",
 		"send_file",
 		`<room_context trust="untrusted">`,
-		"finish_task",
-		"delegate",
-		"never rewrite this prefix",
 	}
 	for _, needle := range required {
 		if !strings.Contains(outA, needle) {
 			t.Errorf("missing expected phrase %q in static system prompt", needle)
 		}
 	}
+	for _, forbidden := range []string{"# Core Rules", "Instance:", "finish_task"} {
+		if strings.Contains(outA, forbidden) {
+			t.Errorf("unexpected hardcoded phrase %q in static system prompt:\n%s", forbidden, outA)
+		}
+	}
 
 	if hasCJK(outA) {
 		t.Fatalf("static system prompt contains CJK characters")
+	}
+}
+
+func TestBuildStaticSystemPromptNoHardcodedPersonaOrEmptyEnv(t *testing.T) {
+	out := BuildStaticSystemPrompt(PromptSnapshot{})
+	if !strings.HasPrefix(out, "# AgeAge Runtime\n") {
+		t.Fatalf("expected prompt without SOUL/AGENT to start with runtime overview, got:\n%s", out)
+	}
+	for _, forbidden := range []string{"# Core Rules", "# Identity", "Instance:", "Environment:", "personal assistant.", "Respond concisely"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("unexpected hardcoded fallback %q in prompt:\n%s", forbidden, out)
+		}
 	}
 }
 
@@ -275,6 +286,9 @@ func TestBuildCompactionPrompt(t *testing.T) {
 			t.Fatalf("compaction slot %q out of order", slot)
 		}
 		prev = idx
+	}
+	if !strings.Contains(out, "omit that section") {
+		t.Fatalf("compaction prompt must allow omitting empty sections:\n%s", out)
 	}
 	if hasCJK(out) {
 		t.Fatalf("compaction prompt contains CJK characters")

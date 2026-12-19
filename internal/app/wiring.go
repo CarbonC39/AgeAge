@@ -16,7 +16,6 @@ import (
 
 	"ageage/internal/browser"
 	"ageage/internal/config"
-	"ageage/internal/docs"
 	"ageage/internal/llm"
 	"ageage/internal/mcp"
 	"ageage/internal/policy"
@@ -173,8 +172,8 @@ func (a *application) wire(s *snapshot, secrets map[string]string) (err error) {
 	s.runtime, err = runtime.NewEngine(runtime.EngineOptions{Store: a.db, Client: s.llmClient,
 		SummaryClient: s.summaryClient, Config: *cfg, Policy: s.policyCfg, Packs: s.packs,
 		MemoryPath: a.paths.MemoryFile(), Usage: s.usage,
-		Prompt: runtime.PromptSnapshot{Soul: s.ext.Soul, Agent: s.ext.Agent, InstanceName: a.paths.Instance,
-			DocsNames: docs.Names(), SandboxSummary: cfg.Sandbox.Backend + " (network=" + cfg.Sandbox.Network + ")"}})
+		Prompt: runtime.PromptSnapshot{Soul: s.ext.Soul, Agent: s.ext.Agent,
+			SandboxSummary: cfg.Sandbox.Backend + " (network=" + cfg.Sandbox.Network + ")"}})
 	return err
 }
 
@@ -208,7 +207,7 @@ func (a *application) builtinPacks(s *snapshot, secrets map[string]string) map[s
 			endpoint = search.SearXNGURL
 		}
 	}
-	memory := tools.NewMemoryTools(tools.MemoryOptions{Preload: cfg.Memory.Preload, DataDir: a.paths.DataDir, Store: a.db,
+	memory := tools.NewMemoryTools(tools.MemoryOptions{DataDir: a.paths.DataDir, Store: a.db,
 		MaxBytes: cfg.Memory.MaxBytes, ContextMaxChars: cfg.Memory.ContextMaxChars, Mutex: &a.memoryMu})
 	memory = append(memory, tools.NewChatHistory(a.db))
 	return map[string]runtime.Pack{

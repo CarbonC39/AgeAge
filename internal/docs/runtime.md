@@ -6,7 +6,7 @@ Always-on tools stay minimal to keep schema overhead low and prompt cache hit ra
 - `bash`: sandboxed shell (`cwd`, `timeout_seconds`, 8 KB inline cap)
 - `web`: `web_fetch` (8 KB cap, Content-Type dispatch), `web_search`
 - `send_file`: send a local file or session `attachment:att-...` to the current room/thread
-- `memory`: `memory_write`, `chat_history` (plus `memory_read` only when `memory.preload = false`)
+- `memory`: `memory_read`, `memory_write`, `chat_history`
 - `open_pack(name)`: load an on-demand tool pack, skill, workflow, or MCP server by exact name
 
 ## Packs & Skills (`open_pack`)

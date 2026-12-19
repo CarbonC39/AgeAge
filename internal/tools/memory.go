@@ -17,7 +17,6 @@ import (
 type MemoryOptions struct {
 	DataDir         string
 	Store           *store.Store
-	Preload         bool
 	MaxBytes        int
 	ContextMaxChars int
 	Mutex           *sync.Mutex
@@ -68,9 +67,6 @@ func NewMemoryTools(options MemoryOptions) []policy.Tool {
 			meta.Idempotent = args.Mode == "replace"
 			return action(meta, args.Target+"/"+args.Mode, args.Target, "Update "+args.Target), nil
 		},
-	}
-	if options.Preload {
-		return []policy.Tool{write}
 	}
 	return []policy.Tool{write, tool[memoryReadArgs]{readMeta("memory_read"), "Read persistent memory or session context.",
 		object(schema{"target": target}), memory.read}}

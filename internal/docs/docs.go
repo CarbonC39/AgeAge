@@ -11,6 +11,9 @@ import (
 //go:embed *.md
 var files embed.FS
 
+// Prefix is the virtual read-only directory exposed to file_read.
+const Prefix = ".ageage/docs/"
+
 // Read returns the contents of an embedded markdown document by filename
 // (for example, "runtime.md"). It returns ("", false) if not found.
 func Read(name string) (string, bool) {
@@ -39,4 +42,14 @@ func Names() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// Paths returns the sorted virtual .ageage/docs/ paths for all embedded docs.
+func Paths() []string {
+	names := Names()
+	paths := make([]string, len(names))
+	for i, name := range names {
+		paths[i] = Prefix + name
+	}
+	return paths
 }

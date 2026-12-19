@@ -274,7 +274,7 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 - **Risk**: `read` · **Idempotent**: `true`
 - **Behavior**: Queries local `room_log` for the current room/thread strictly after `cleared_after_ingest_seq`. Optional fields: `query`, `sender`, `limit`.
 
-### `memory_read` (Optional — exposed only when `memory.preload = false`)
+### `memory_read`
 - **Risk**: `read` · **Idempotent**: `true`
 - **JSON Schema**:
 ```json

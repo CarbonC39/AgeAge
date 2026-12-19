@@ -53,12 +53,29 @@ func TestInitAndConfigCheck(t *testing.T) {
 	if _, err := executeCommand(t.Context(), flags, "init", "--minimal"); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]os.FileMode{paths.ConfigFile(): 0600, paths.MemoryFile(): 0600, paths.ConfigDir: 0700,
-		paths.DataDir: 0700, paths.StagedDir(): 0700, filepath.Join(paths.ExtDir(), "skills"): 0700, filepath.Join(paths.ExtDir(), "workflows"): 0700} {
+	for path, want := range map[string]os.FileMode{
+		paths.ConfigFile():                         0600,
+		paths.MemoryFile():                         0600,
+		filepath.Join(paths.ExtDir(), "SOUL.md"):   0600,
+		filepath.Join(paths.ExtDir(), "AGENT.md"):  0600,
+		paths.ConfigDir:                            0700,
+		paths.DataDir:                              0700,
+		paths.StagedDir():                          0700,
+		filepath.Join(paths.ExtDir(), "skills"):    0700,
+		filepath.Join(paths.ExtDir(), "workflows"): 0700,
+	} {
 		info, err := os.Stat(path)
 		if err != nil || info.Mode().Perm() != want {
 			t.Fatalf("unexpected mode for %s: %v %v", path, info, err)
 		}
+	}
+	soul, err := os.ReadFile(filepath.Join(paths.ExtDir(), "SOUL.md"))
+	if err != nil || string(soul) != config.DefaultSoulTemplate() {
+		t.Fatalf("SOUL.md template mismatch: %v", err)
+	}
+	agent, err := os.ReadFile(filepath.Join(paths.ExtDir(), "AGENT.md"))
+	if err != nil || string(agent) != config.DefaultAgentTemplate() {
+		t.Fatalf("AGENT.md template mismatch: %v", err)
 	}
 	actual, err := os.ReadFile(paths.ConfigFile())
 	if err != nil || string(actual) != config.MinimalConfigTemplate() {

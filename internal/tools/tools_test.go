@@ -327,6 +327,21 @@ func TestFileReadResources(t *testing.T) {
 	storage, session, ctx := sessionFixture(t)
 	read := NewFileRead(FileReadOptions{Roots: roots, Store: storage, Vision: true})
 	doc := execute(t, ctx, read, map[string]any{"path": ".ageage/docs/runtime.md"})
+	requireText(t, doc.Text, "AgeAge")
+	dotDoc := execute(t, ctx, read, map[string]any{"path": "./.ageage/docs/runtime.md"})
+	if dotDoc.Text != doc.Text {
+		t.Fatal("cleaned ./.ageage/docs/ path did not match embedded doc")
+	}
+	if !IsVirtualDoc(dir, ".ageage/docs/runtime.md") || !IsVirtualDoc(dir, "./.ageage/docs/workflow.md") {
+		t.Fatal("embedded doc should match IsVirtualDoc")
+	}
+	if IsVirtualDoc(dir, ".ageage/docs/nonexistent.md") || IsVirtualDoc(dir, ".ageage/docs/../../etc/passwd") || IsVirtualDoc(dir, ".ageage/docs") {
+		t.Fatal("non-embedded path must not match IsVirtualDoc")
+	}
+	// Even if a real file exists under .ageage/docs/ on disk, .ageage/docs/ strictly serves embedded docs.
+	writeFixture(t, dir, filepath.Join(".ageage", "docs", "custom.md"), "disk file", 0600)
+	_, err := invoke(ctx, read, map[string]any{"path": ".ageage/docs/custom.md"})
+	requireCategory(t, err, policy.NotFound)
 	requireText(t, doc.Text, "1: ", "next_line=")
 	image := "\x89PNG\r\n\x1a\nfixture"
 	writeFixture(t, dir, "image.png", image, 0600)
@@ -335,7 +350,7 @@ func TestFileReadResources(t *testing.T) {
 		string(result.Parts[0].Data) != image || result.Text != "Image loaded." {
 		t.Fatalf("unexpected image result: %+v", result)
 	}
-	_, err := invoke(ctx, NewFileRead(FileReadOptions{Roots: roots}), map[string]any{"path": "image.png"})
+	_, err = invoke(ctx, NewFileRead(FileReadOptions{Roots: roots}), map[string]any{"path": "image.png"})
 	requireCategory(t, err, policy.InvalidArgs)
 	meta, err := storage.StageStream(ctx, session.ID, "upload", "file.txt", "text/plain", strings.NewReader("staged text"), 100)
 	if err != nil {
@@ -642,8 +657,8 @@ func TestMemoryWrite(t *testing.T) {
 	}
 	execute(t, ctx, NewContextUpdate(write), map[string]any{"mode": "replace", "content": "updated context"})
 	requireText(t, execute(t, ctx, read, map[string]any{"target": "context"}).Text, "updated context")
-	if len(NewMemoryTools(MemoryOptions{Preload: true})) != 1 {
-		t.Fatal("preloaded memory exposes memory_read")
+	if len(NewMemoryTools(MemoryOptions{})) != 2 {
+		t.Fatal("memory tools must expose both memory_write and memory_read")
 	}
 	info, err := write.(policy.ActionClassifier).ClassifyAction(json.RawMessage(`{"target":"context","mode":"replace","content":"new"}`))
 	if err != nil || info.ActionKey != "context/replace" || !info.Meta.Idempotent {

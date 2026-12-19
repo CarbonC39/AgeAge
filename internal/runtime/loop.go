@@ -383,9 +383,6 @@ func (s *runState) stepInputs(ctx context.Context, fixed map[string]mountedTool)
 		return nil, "", err
 	}
 	active, err := s.engine.sessionTools(ctx, session)
-	if findSnapshot(s.history).MemoryPreload {
-		delete(active, "memory_read")
-	}
 	return filterTools(active, s.scope.AllowedTools), BuildDynamicTail(TailContext{
 		ContextMD: session.ContextMD, Todos: s.todos,
 	}), err

@@ -96,7 +96,7 @@ action = "ask"
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `preload` | bool | `true` | Embeds `$DATA/MEMORY.md` in the session-start `messages[0]` prefix. When `false`, exposes `memory_read` for on-demand reads. |
+| `preload` | bool | `true` | Embeds `$DATA/MEMORY.md` in the session-start `messages[0]` prefix. `memory_read` remains available for live reads after mid-session edits. |
 | `max_bytes` | int | `6144` | Hard byte cap for `$DATA/MEMORY.md` (max 6144). |
 | `context_max_chars` | int | `2000` | Hard character cap for session `context_md` (max 2000). |
 

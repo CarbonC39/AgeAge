@@ -112,6 +112,14 @@ func (o *options) initCommand() *cobra.Command {
 			if err := writePrivate(paths.MemoryFile(), "", false); err != nil && !errors.Is(err, os.ErrExist) {
 				return err
 			}
+			for name, text := range map[string]string{
+				"SOUL.md":  config.DefaultSoulTemplate(),
+				"AGENT.md": config.DefaultAgentTemplate(),
+			} {
+				if err := writePrivate(filepath.Join(paths.ExtDir(), name), text, false); err != nil && !errors.Is(err, os.ErrExist) {
+					return err
+				}
+			}
 			if o.json {
 				return printJSON(cmd, map[string]any{"config_path": paths.ConfigFile(), "data_dir": paths.DataDir})
 			}

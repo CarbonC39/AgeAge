@@ -497,3 +497,86 @@ func TestStageQuotaAndTTL(t *testing.T) {
 		t.Fatalf("expired upload was retained: %v", err)
 	}
 }
+
+func TestSyncMutationReplayAndReceiptRetention(t *testing.T) {
+	db, _, _ := openTestStore(t)
+	db.SetRoomLogMaxPerRoom(2)
+	ctx := t.Context()
+	edit := RoomLogMutation{EventID: "edit", RoomID: "room", TargetID: "target", SenderID: "sender", Body: "updated"}
+	if _, err := db.CommitSyncBatch(ctx, "account", "first", nil, nil, nil, edit); err != nil {
+		t.Fatal(err)
+	}
+	event := RoomLogEvent{EventID: "target", RoomID: "room", SenderID: "sender", TrustRole: "trigger", Body: "before"}
+	got, err := db.CommitSyncBatch(ctx, "account", "second", nil, nil, []RoomLogEvent{event}, edit)
+	if err != nil || len(got) != 1 || got[0].Body != "updated" {
+		t.Fatalf("insert: %+v, %v", got, err)
+	}
+	event.EventID = ""
+	if _, err := db.CommitSyncBatch(ctx, "account", "invalid", nil, nil, []RoomLogEvent{event}); err == nil {
+		t.Fatal("accepted empty event ID")
+	}
+	for _, id := range []string{"one", "two", "three", "four", "five", "six"} {
+		event.EventID = id
+		if _, err := db.CommitSyncBatch(ctx, "account", id, nil, nil, []RoomLogEvent{event}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM room_event_receipts").Scan(&count); err != nil || count != 4 {
+		t.Fatalf("receipts=%d err=%v", count, err)
+	}
+}
+
+func TestGCPreviewInitializationAndDeleteTurn(t *testing.T) {
+	preview, err := OpenGCPreview(filepath.Join(t.TempDir(), "missing.db"), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer preview.Close()
+	if preview.pins == nil || preview.streams == nil || !filepath.IsAbs(preview.stagedDir) {
+		t.Fatal("preview store is missing staging initialization")
+	}
+	db, _, _ := openTestStore(t)
+	session := sessionFor(t, db, "room")
+	file := stage(t, db, session.ID, "tool_output")
+	_, err = db.AppendMessage(t.Context(), Message{SessionID: session.ID, TurnID: "turn", Kind: "tool_result", Role: "tool", PayloadJSON: "{}", Refs: []string{file.Ref}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteTurn(t.Context(), session.ID, "turn"); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := db.db.QueryRow("SELECT state FROM staged_files WHERE ref = ?", file.Ref).Scan(&state); err != nil || state != "deleting" {
+		t.Fatalf("state=%s err=%v", state, err)
+	}
+}
+
+func TestRoomReceiptMigrationFromV2(t *testing.T) {
+	db, path, staged := openTestStore(t)
+	ctx := t.Context()
+	event := RoomLogEvent{EventID: "retained", RoomID: "room", TrustRole: "observed"}
+	_, err := db.CommitSyncBatch(ctx, "account", "one", nil, nil, []RoomLogEvent{event})
+	must(t, err)
+	_, err = db.db.ExecContext(ctx, `
+		DROP TABLE room_event_receipts;
+		CREATE TABLE room_event_receipts(event_id TEXT PRIMARY KEY);
+		INSERT INTO room_event_receipts VALUES ('retained'), ('expired');
+		UPDATE schema_migrations SET version=2;
+	`)
+	must(t, err)
+	must(t, db.Close())
+	migrated, err := Open(path, staged)
+	must(t, err)
+	defer migrated.Close()
+	got, err := migrated.CommitSyncBatch(ctx, "account", "two", nil, nil, []RoomLogEvent{event})
+	must(t, err)
+	if len(got) != 0 {
+		t.Fatal("retained event replayed after migration")
+	}
+	var count int
+	must(t, migrated.db.QueryRowContext(ctx, "SELECT count(*) FROM room_event_receipts").Scan(&count))
+	if count != 1 {
+		t.Fatalf("migrated receipts=%d", count)
+	}
+}

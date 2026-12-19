@@ -23,7 +23,7 @@ import (
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 var ErrNotFound = errors.New("record not found")
 
@@ -58,13 +58,19 @@ func Open(dbPath, stagedDir string) (*Store, error) {
 
 // OpenGCPreview opens an existing database read-only or previews an empty store.
 func OpenGCPreview(dbPath, stagedDir string) (*Store, error) {
+	stagedDir, err := filepath.Abs(stagedDir)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		db, err := sql.Open("sqlite", ":memory:")
 		if err != nil {
 			return nil, err
 		}
 		db.SetMaxOpenConns(1)
-		s := &Store{db: db, stagedDir: stagedDir}
+		s := &Store{db: db, stagedDir: stagedDir, pins: make(map[string]int), streams: make(map[string]struct{})}
+		s.SetRoomLogMaxPerRoom(0)
+		s.SetStagedMaxBytes(512 << 20)
 		if err := s.initialize(context.Background()); err != nil {
 			return nil, errors.Join(err, s.Close())
 		}
@@ -113,9 +119,6 @@ func (s *Store) initialize(ctx context.Context) error {
 			if _, err := tx.ExecContext(ctx, schema); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, roomEventReceiptSchema); err != nil {
-				return err
-			}
 			_, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", schemaVersion, now())
 			return err
 		}
@@ -123,11 +126,15 @@ func (s *Store) initialize(ctx context.Context) error {
 		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
 			return err
 		}
-		if version == 1 {
-			if _, err := tx.ExecContext(ctx, roomEventReceiptSchema); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO room_event_receipts(event_id) SELECT event_id FROM room_log"); err != nil {
+		if version == 1 || version == 2 {
+			// Legacy receipts had no room attribution. Rebuild from retained events.
+			if _, err := tx.ExecContext(ctx, `
+				DROP TABLE IF EXISTS room_event_receipts;
+				CREATE TABLE room_event_receipts (event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL);
+				CREATE INDEX idx_room_event_receipts_room ON room_event_receipts(room_id);
+				INSERT INTO room_event_receipts(event_id, room_id)
+					SELECT event_id, room_id FROM room_log ORDER BY ingest_seq;
+			`); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", schemaVersion, now())
@@ -368,8 +375,24 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 }
 
 func (s *Store) DeleteTurn(ctx context.Context, sessionID, turnID string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM messages WHERE session_id = ? AND turn_id = ?", sessionID, turnID)
-	return err
+	s.pinMu.Lock()
+	defer s.pinMu.Unlock()
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		refs, err := tx.QueryContext(ctx, `SELECT DISTINCT f.ref FROM message_files f JOIN messages m ON m.id = f.message_id
+			WHERE m.session_id = ? AND m.turn_id = ?`, sessionID, turnID)
+		linked, err := collect(refs, err, func(row scanner) (string, error) {
+			var ref string
+			err := row.Scan(&ref)
+			return ref, err
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM messages WHERE session_id = ? AND turn_id = ?", sessionID, turnID); err != nil {
+			return err
+		}
+		return markUnreferencedToolOutputs(ctx, tx, linked)
+	})
 }
 
 // ReplaceMessagesForCompaction replaces history in the supplied order. An existing
@@ -425,15 +448,22 @@ func (s *Store) ReplaceMessagesForCompaction(ctx context.Context, sessionID stri
 			}
 		}
 		for _, refs := range oldRefs {
-			for _, ref := range refs {
-				if _, err := tx.ExecContext(ctx, `UPDATE staged_files SET state = 'deleting' WHERE ref = ?
-					AND kind = 'tool_output' AND state = 'ready' AND ref NOT IN (SELECT ref FROM message_files)`, ref); err != nil {
-					return err
-				}
+			if err := markUnreferencedToolOutputs(ctx, tx, refs); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
+}
+
+func markUnreferencedToolOutputs(ctx context.Context, tx *sql.Tx, refs []string) error {
+	for _, ref := range refs {
+		if _, err := tx.ExecContext(ctx, `UPDATE staged_files SET state = 'deleting' WHERE ref = ?
+			AND kind = 'tool_output' AND state = 'ready' AND ref NOT IN (SELECT ref FROM message_files)`, ref); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func defaultString(value, fallback string) string {

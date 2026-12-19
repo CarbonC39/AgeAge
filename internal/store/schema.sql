@@ -68,8 +68,10 @@ CREATE TABLE room_log (
 CREATE INDEX idx_room_log_room_seq ON room_log(room_id, ingest_seq DESC);
 
 CREATE TABLE room_event_receipts (
-    event_id TEXT PRIMARY KEY
+    event_id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL
 );
+CREATE INDEX idx_room_event_receipts_room ON room_event_receipts(room_id);
 
 CREATE TABLE sync_state (
     account_key TEXT NOT NULL,

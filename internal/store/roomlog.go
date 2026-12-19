@@ -17,10 +17,6 @@ type RoomLogEvent struct {
 
 const roomLogColumns = "ingest_seq, event_id, room_id, thread_id, sender_id, sender_name, trust_role, body, meta_json, origin_ts, redacted"
 
-const roomEventReceiptSchema = `CREATE TABLE IF NOT EXISTS room_event_receipts (
-	event_id TEXT PRIMARY KEY
-)`
-
 // RoomLogMutation describes a timeline edit or redaction to commit with its sync batch.
 type RoomLogMutation struct {
 	EventID, RoomID, TargetID, SenderID, Body string
@@ -71,6 +67,7 @@ func (s *Store) CommitSyncBatch(ctx context.Context, accountKey, nextBatch strin
 			}
 		}
 		touched := make(map[string]bool)
+		insertedIndex := make(map[string]int)
 		for _, event := range events {
 			event.MetaJSON = defaultString(event.MetaJSON, "{}")
 			if event.Redacted {
@@ -83,13 +80,17 @@ func (s *Store) CommitSyncBatch(ctx context.Context, accountKey, nextBatch strin
 			default:
 				return errors.New("invalid room log trust role")
 			}
-			fresh, err := recordRoomEvent(ctx, tx, event.EventID)
+			fresh, err := recordRoomEvent(ctx, tx, event.RoomID, event.EventID)
 			if err != nil {
 				return err
 			}
 			if !fresh {
 				if event.Redacted {
 					err = applyRedaction(ctx, tx, event.RoomID, event.EventID)
+					if j, ok := insertedIndex[event.EventID]; err == nil && ok {
+						inserted[j].Redacted = true
+						inserted[j].Body, inserted[j].MetaJSON = "", "{}"
+					}
 					if err != nil && !errors.Is(err, ErrNotFound) {
 						return err
 					}
@@ -104,12 +105,12 @@ func (s *Store) CommitSyncBatch(ctx context.Context, accountKey, nextBatch strin
 			if err != nil {
 				return err
 			}
+			insertedIndex[event.EventID] = len(inserted)
 			inserted = append(inserted, event)
 			touched[event.RoomID] = true
 		}
-		redacted := make(map[string]bool)
 		for _, mutation := range mutations {
-			fresh, err := recordRoomEvent(ctx, tx, mutation.EventID)
+			fresh, err := recordRoomEvent(ctx, tx, mutation.RoomID, mutation.EventID)
 			if err != nil {
 				return err
 			}
@@ -118,20 +119,27 @@ func (s *Store) CommitSyncBatch(ctx context.Context, accountKey, nextBatch strin
 			}
 			if mutation.Redact {
 				err = applyRedaction(ctx, tx, mutation.RoomID, mutation.TargetID)
-				if err == nil {
-					redacted[mutation.TargetID] = true
-				}
 			} else {
 				err = applyEdit(ctx, tx, mutation.RoomID, mutation.TargetID, mutation.SenderID, mutation.Body, mutation.MetaJSON)
 			}
-			if err != nil && !errors.Is(err, ErrNotFound) {
+			if errors.Is(err, ErrNotFound) {
+				if _, err := tx.ExecContext(ctx, "DELETE FROM room_event_receipts WHERE event_id = ?", mutation.EventID); err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
 				return err
 			}
-		}
-		for i := range inserted {
-			if redacted[inserted[i].EventID] {
-				inserted[i].Redacted = true
-				inserted[i].Body, inserted[i].MetaJSON = "", "{}"
+			touched[mutation.RoomID] = true
+			if j, ok := insertedIndex[mutation.TargetID]; ok {
+				if mutation.Redact {
+					inserted[j].Redacted = true
+					inserted[j].Body, inserted[j].MetaJSON = "", "{}"
+				} else {
+					inserted[j].Body = mutation.Body
+					inserted[j].MetaJSON = defaultString(mutation.MetaJSON, inserted[j].MetaJSON)
+				}
 			}
 		}
 		maxPerRoom := s.maxPerRoom.Load()
@@ -139,6 +147,12 @@ func (s *Store) CommitSyncBatch(ctx context.Context, accountKey, nextBatch strin
 			if _, err := tx.ExecContext(ctx, `DELETE FROM room_log WHERE room_id = ? AND ingest_seq <=
 				(SELECT ingest_seq FROM room_log WHERE room_id = ? ORDER BY ingest_seq DESC LIMIT 1 OFFSET ?)`,
 				room, room, maxPerRoom); err != nil {
+				return err
+			}
+			// Keep a replay window beyond the visible log, including recent mutations.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM room_event_receipts WHERE room_id = ? AND rowid <=
+				(SELECT rowid FROM room_event_receipts WHERE room_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?)
+				AND event_id NOT IN (SELECT event_id FROM room_log WHERE room_id = ?)`, room, room, maxPerRoom*2, room); err != nil {
 				return err
 			}
 		}
@@ -150,8 +164,11 @@ func (s *Store) CommitSyncBatch(ctx context.Context, accountKey, nextBatch strin
 	return inserted, nil
 }
 
-func recordRoomEvent(ctx context.Context, tx *sql.Tx, eventID string) (bool, error) {
-	result, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO room_event_receipts(event_id) VALUES (?)", eventID)
+func recordRoomEvent(ctx context.Context, tx *sql.Tx, roomID, eventID string) (bool, error) {
+	if eventID == "" {
+		return false, errors.New("room event ID is required")
+	}
+	result, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO room_event_receipts(event_id, room_id) VALUES (?, ?)", eventID, roomID)
 	if err != nil {
 		return false, err
 	}

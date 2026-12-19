@@ -48,16 +48,10 @@ func NewBash(cfg sandbox.Config, roots *RootSet) policy.Tool {
 				stdout, stderr, truncated, err := sandbox.RunCaptured(ctx, cmd, commandCaptureLimit)
 				result := policy.ToolResult{Text: commandOutput(stdout, stderr, truncated)}
 				if err != nil {
-					if ctx.Err() != nil {
-						return result, ctx.Err()
-					}
-					if cmd.Process == nil {
-						return result, fail(policy.SandboxError, err.Error())
-					}
 					var exit *exec.ExitError
 					sandboxFailure := cfg.Backend == "bwrap" && strings.HasPrefix(strings.TrimSpace(string(stderr[:min(1024, len(stderr))])), "bwrap:")
-					if errors.As(err, &exit) && exit.ExitCode() > 0 && !sandboxFailure {
-						result.Text = fmt.Sprintf("exit_code: %d\n%s", exit.ExitCode(), result.Text)
+					if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() > 0 && !sandboxFailure {
+						result.Text = fmt.Sprintf("exit_code: %d%s\n%s", exit.ExitCode(), exitSignalHint(exit.ExitCode()), result.Text)
 						return result, nil
 					}
 					return result, processFailure(ctx, err, stderr, "Shell command")
@@ -86,16 +80,27 @@ func commandOutput(stdout, stderr []byte, truncated bool) string {
 }
 
 func processFailure(ctx context.Context, err error, stderr []byte, label string) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	diagnostic := strings.TrimSpace(string(stderr[:min(1024, len(stderr))]))
-	if strings.HasPrefix(diagnostic, "bwrap:") {
-		return fail(policy.SandboxError, diagnostic)
+	var exit *exec.ExitError
+	var failure *policy.ErrorEnvelope
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		failure = retry(policy.Timeout, label+" timed out.")
+	case errors.Is(ctx.Err(), context.Canceled):
+		failure = fail(policy.Timeout, label+" was canceled.")
+	case strings.HasPrefix(diagnostic, "bwrap:"):
+		return fail(policy.SandboxError, label+" sandbox failed: "+diagnostic)
+	case errors.As(err, &exit):
+		message := fmt.Sprintf("%s failed: %s%s.", label, exit, exitSignalHint(exit.ExitCode()))
+		if signal := processSignal(exit); signal != "" {
+			message = fmt.Sprintf("%s terminated by signal %s.", label, signal)
+		}
+		failure = fail("upstream_error", message)
+	default:
+		failure = fail(policy.SandboxError, fmt.Sprintf("%s failed: %s.", label, err))
 	}
-	message := fmt.Sprintf("%s failed: %s.", label, err)
 	if diagnostic != "" {
-		message += " " + diagnostic
+		failure.Message += " Standard error: " + diagnostic
 	}
-	return retry("upstream_error", message)
+	return failure
 }

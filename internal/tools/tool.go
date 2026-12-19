@@ -210,7 +210,14 @@ func structured(err error) error {
 	if errors.As(err, &envelope) {
 		return envelope
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	var value policy.ErrorEnvelope
+	if errors.As(err, &value) {
+		return &value
+	}
+	if errors.Is(err, context.Canceled) {
+		return fail(policy.Timeout, err.Error())
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return retry(policy.Timeout, err.Error())
 	}
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrNotFound) {

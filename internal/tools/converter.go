@@ -135,7 +135,9 @@ func (c *Converter) convert(ctx context.Context, input openedInput, extension st
 	if len(command.Args) == 0 {
 		args = append(args, in)
 	}
+	writesFile := false
 	for _, arg := range command.Args {
+		writesFile = writesFile || strings.Contains(arg, "{output}")
 		args = append(args, strings.NewReplacer("{input}", in, "{output}", out).Replace(arg))
 	}
 	cfg := c.options.Sandbox
@@ -144,35 +146,39 @@ func (c *Converter) convert(ctx context.Context, input openedInput, extension st
 	if cfg.Backend == "bwrap" {
 		spec.ExtraRO, spec.ExtraRW, spec.DenyNet = []string{in}, []string{outDir}, true
 	}
+	label := fmt.Sprintf("Document converter %q for .%s", filepath.Base(command.Command), extension)
 	cmd, err := sandbox.BuildCommand(ctx, cfg, spec)
 	if err != nil {
-		return "", fail(policy.SandboxError, err.Error())
+		return "", fail(policy.SandboxError, label+": "+err.Error())
 	}
 	stdout, stderr, truncated, err := sandbox.RunCaptured(ctx, cmd, maxOutput)
 	if err != nil {
-		return "", processFailure(ctx, err, stderr, "Document converter")
+		return "", processFailure(ctx, err, stderr, label)
 	}
-	root, err := os.OpenRoot(outDir)
-	if err != nil {
-		return "", err
-	}
-	defer root.Close()
-	p := rootedPath{root: root, name: filepath.Base(out), path: out}
-	file, _, err := p.open()
-	switch {
-	case err == nil:
+	if writesFile {
+		root, err := os.OpenRoot(outDir)
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+		p := rootedPath{root: root, name: filepath.Base(out), path: out}
+		file, _, err := p.open()
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fail("upstream_error", label+" exited successfully without creating the requested {output} file.")
+		}
+		if err != nil {
+			return "", err
+		}
 		defer file.Close()
 		stdout, err = readBounded(file, maxOutput)
 		if err != nil {
 			return "", err
 		}
-	case !errors.Is(err, os.ErrNotExist):
-		return "", err
-	case truncated:
-		return "", fail("limit_exceeded", "The converter output exceeds the 4 MiB capture limit.")
+	} else if truncated {
+		return "", fail("limit_exceeded", label+" exceeded the 4 MiB capture limit.")
 	}
 	if !utf8.Valid(stdout) {
-		return "", retry("upstream_error", fmt.Sprintf("Converter for .%s did not return UTF-8 text.", extension))
+		return "", fail("upstream_error", label+" did not return UTF-8 text.")
 	}
 	result := string(stdout)
 	c.mu.Lock()

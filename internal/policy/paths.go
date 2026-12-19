@@ -90,27 +90,35 @@ func (cfg Config) localPaths(tool string, args map[string]any) ([]checkedPath, e
 	return paths, nil
 }
 
-var protectedNames = [...]string{
-	".git", "master.key", "credentials.toml", "ageage.db", "ageage.db-wal", "ageage.db-shm",
-	"ageage.db-journal", "instance.lock", "daemon.sock",
+// IsGitPath identifies the one reserved path component across workspaces.
+// Instance files are protected by their configured paths, regardless of name.
+func IsGitPath(path string) bool {
+	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
+		if strings.EqualFold(part, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+// WithinProtectedPath also covers case aliases on case-insensitive filesystems.
+// Use exact path comparisons for granting access.
+func WithinProtectedPath(root, path string) bool {
+	return within(strings.ToLower(root), strings.ToLower(path))
 }
 
 func (cfg Config) protected(path string) bool {
-	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
-		for _, name := range protectedNames {
-			if strings.EqualFold(part, name) {
-				return true
-			}
-		}
+	if IsGitPath(path) {
+		return true
 	}
-	if cfg.ConfigDir != "" && (within(cfg.ConfigDir, path) || within(path, cfg.ConfigDir)) {
+	if cfg.ConfigDir != "" && (WithinProtectedPath(cfg.ConfigDir, path) || WithinProtectedPath(path, cfg.ConfigDir)) {
 		editable := filepath.Join(cfg.ConfigDir, "config.toml")
 		if path != editable || (!contains(cfg.RO, editable) && !contains(cfg.RW, editable)) {
 			return true
 		}
 	}
 	for _, root := range cfg.ProtectedPaths {
-		if within(root, path) || within(path, root) {
+		if WithinProtectedPath(root, path) || WithinProtectedPath(path, root) {
 			return true
 		}
 	}

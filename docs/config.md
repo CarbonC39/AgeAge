@@ -14,7 +14,8 @@ Online reloads (`!reload`, `ageage reload`, or `SIGHUP`) validate the candidate 
 
 - `~` expands to the current user's home directory.
 - `$DATA` expands to `~/.local/share/ageage/<instance>`.
-- `$CONFIG` (`~/.config/ageage/<instance>`) is never mountable as a whole directory (an explicit single-file `$CONFIG/config.toml` entry is allowed). `master.key`, `credentials.toml`, `ageage.db` (`-wal`/`-shm`/`-journal`), `staged/`, `$DATA/MEMORY.md`, `instance.lock`, `daemon.sock`, and `.git/` subtrees are excluded from ordinary file tools.
+- `$CONFIG` (`~/.config/ageage/<instance>`) is never mountable as a whole directory (an explicit single-file `$CONFIG/config.toml` entry is allowed).
+- File tools protect the instance’s `$CONFIG/master.key`, `$CONFIG/credentials.toml`, `$DATA/ageage.db` and its SQLite sidecars, `$DATA/staged/`, `$DATA/MEMORY.md`, and the runtime directory containing `instance.lock` and `daemon.sock`. Unrelated files with the same names remain accessible within their grants. The `.git` path component is reserved everywhere.
 
 ## `[llm]`
 

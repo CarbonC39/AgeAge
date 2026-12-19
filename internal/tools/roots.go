@@ -69,7 +69,10 @@ func NewRootSet(options RootOptions) (*RootSet, error) {
 		if err != nil {
 			return nil, err
 		}
-		roots.protected = append(roots.protected, path, resolved)
+		roots.protected = append(roots.protected, path)
+		if resolved != path {
+			roots.protected = append(roots.protected, resolved)
+		}
 	}
 	for _, group := range []struct {
 		paths []string
@@ -86,15 +89,12 @@ func NewRootSet(options RootOptions) (*RootSet, error) {
 
 func (r *RootSet) addGrant(path string, write bool) error {
 	path = r.absolute(path)
-	if isProtectedName(path) {
+	if policy.IsGitPath(path) {
 		return fail(policy.PermissionDenied, "A protected path cannot be granted.")
 	}
 	resolved, err := resolveExisting(path)
 	if err != nil {
 		return err
-	}
-	if isProtectedName(resolved) {
-		return fail(policy.PermissionDenied, "A protected path cannot be granted.")
 	}
 	base := resolved
 	info, err := os.Stat(resolved)
@@ -112,6 +112,15 @@ func (r *RootSet) addGrant(path string, write bool) error {
 		}
 		return fail(policy.InvalidArgs, "A filesystem grant must name a directory or regular file.")
 	}
+	grant := rootGrant{path: resolved, file: file, write: write}
+	if err := r.checkPath(resolved, &grant, write); err != nil {
+		return err
+	}
+	if file && info != nil {
+		if err := checkProtectedFile(info, r.protected); err != nil {
+			return err
+		}
+	}
 	if file {
 		base = filepath.Dir(resolved)
 	}
@@ -119,7 +128,8 @@ func (r *RootSet) addGrant(path string, write bool) error {
 	if err != nil {
 		return err
 	}
-	r.grants = append(r.grants, rootGrant{path: resolved, root: root, file: file, write: write})
+	grant.root = root
+	r.grants = append(r.grants, grant)
 	return nil
 }
 
@@ -146,19 +156,6 @@ func (r *RootSet) absolute(path string) string {
 func within(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-var protectedNames = [...]string{".git", "master.key", "credentials.toml", "ageage.db", "ageage.db-wal", "ageage.db-shm", "ageage.db-journal", "daemon.sock", "instance.lock"}
-
-func isProtectedName(path string) bool {
-	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
-		for _, protected := range protectedNames {
-			if strings.EqualFold(part, protected) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func resolveExisting(path string) (string, error) {
@@ -195,15 +192,15 @@ func (r *RootSet) grantFor(path string) *rootGrant {
 }
 
 func (r *RootSet) checkPath(path string, grant *rootGrant, write bool) error {
-	if grant == nil || isProtectedName(path) || (write && !grant.write) {
+	if grant == nil || policy.IsGitPath(path) || (write && !grant.write) {
 		return fail(policy.PermissionDenied, "Path is outside the permitted filesystem grants or is protected.")
 	}
 	for _, protected := range r.protected {
-		if within(protected, path) {
+		if policy.WithinProtectedPath(protected, path) {
 			return fail(policy.PermissionDenied, "Access to the protected path is denied.")
 		}
 	}
-	if r.configDir != "" && within(r.configDir, path) &&
+	if r.configDir != "" && policy.WithinProtectedPath(r.configDir, path) &&
 		(!grant.file || path != filepath.Join(r.configDir, "config.toml")) {
 		return fail(policy.PermissionDenied, "The config file requires an explicit file grant.")
 	}
@@ -217,7 +214,7 @@ func (r *RootSet) resolve(path string, write bool) (string, *rootGrant, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return "", nil, fail(policy.InvalidArgs, "A nonempty filesystem path is required.")
 	}
-	if isProtectedName(path) {
+	if policy.IsGitPath(path) {
 		return "", nil, fail(policy.PermissionDenied, "Access to the protected path is denied.")
 	}
 	path = r.absolute(path)
@@ -239,6 +236,7 @@ func (r *RootSet) resolve(path string, write bool) (string, *rootGrant, error) {
 type rootedPath struct {
 	root       *os.Root
 	name, path string
+	protected  []string
 }
 
 func (r *RootSet) file(path string, write bool) (rootedPath, error) {
@@ -262,15 +260,35 @@ func (r *RootSet) file(path string, write bool) (rootedPath, error) {
 		root.Close()
 		return rootedPath{}, fail(policy.PermissionDenied, "The parent directory changed while opening the path.")
 	}
-	return rootedPath{root: root, name: filepath.Base(path), path: path}, nil
+	return rootedPath{root: root, name: filepath.Base(path), path: path, protected: r.protected}, nil
 }
 
 func (p rootedPath) stat() (os.FileInfo, error) {
 	info, err := p.root.Lstat(p.name)
-	if err == nil && !info.Mode().IsRegular() {
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
 		return nil, fail(policy.PermissionDenied, "The requested path must be a regular file.")
 	}
-	return info, err
+	if err := checkProtectedFile(info, p.protected); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// A hard link to a protected instance file can have any basename.
+func checkProtectedFile(info os.FileInfo, protected []string) error {
+	for _, path := range protected {
+		target, err := os.Stat(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect protected file: %w", err)
+		}
+		if err == nil && os.SameFile(info, target) {
+			return fail(policy.PermissionDenied, "The file aliases a protected instance file.")
+		}
+	}
+	return nil
 }
 
 func (p rootedPath) open() (*os.File, os.FileInfo, error) {
@@ -378,7 +396,7 @@ func changedFile(path string) error {
 
 // OpenLocalAttachment opens a file explicitly selected by a local control client.
 func (r *RootSet) OpenLocalAttachment(path string) (*os.File, os.FileInfo, error) {
-	if !filepath.IsAbs(path) || isProtectedName(path) {
+	if !filepath.IsAbs(path) || policy.IsGitPath(path) {
 		return nil, nil, fail(policy.PermissionDenied, "Protected paths cannot be attached.")
 	}
 	canonical, err := filepath.EvalSymlinks(filepath.Dir(path))
@@ -386,11 +404,11 @@ func (r *RootSet) OpenLocalAttachment(path string) (*os.File, os.FileInfo, error
 		return nil, nil, err
 	}
 	canonical = filepath.Join(canonical, filepath.Base(path))
-	if isProtectedName(canonical) || (r.configDir != "" && within(r.configDir, canonical)) {
+	if policy.IsGitPath(canonical) || (r.configDir != "" && policy.WithinProtectedPath(r.configDir, canonical)) {
 		return nil, nil, fail(policy.PermissionDenied, "Protected paths cannot be attached.")
 	}
 	for _, protected := range r.protected {
-		if within(protected, canonical) {
+		if policy.WithinProtectedPath(protected, canonical) {
 			return nil, nil, fail(policy.PermissionDenied, "Protected paths cannot be attached.")
 		}
 	}
@@ -399,15 +417,5 @@ func (r *RootSet) OpenLocalAttachment(path string) (*os.File, os.FileInfo, error
 		return nil, nil, err
 	}
 	defer root.Close()
-	file, info, err := (rootedPath{root: root, name: filepath.Base(canonical), path: canonical}).open()
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, protected := range r.protected {
-		if target, err := os.Stat(protected); err == nil && os.SameFile(info, target) {
-			file.Close()
-			return nil, nil, fail(policy.PermissionDenied, "Protected files cannot be attached.")
-		}
-	}
-	return file, info, nil
+	return (rootedPath{root: root, name: filepath.Base(canonical), path: canonical, protected: r.protected}).open()
 }

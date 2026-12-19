@@ -396,7 +396,7 @@ func TestFileWriteAndEdit(t *testing.T) {
 		t.Fatalf("new file mode: %v, %v", info, err)
 	}
 	writeFixture(t, dir, ".git/config", "private", 0600)
-	for _, name := range []string{".git/config", ".git/../notes", "master.key", "credentials.toml"} {
+	for _, name := range []string{".git/config", ".git/../notes", ".GIT/config"} {
 		_, err := invoke(ctx, read, map[string]any{"path": name})
 		requireCategory(t, err, policy.PermissionDenied)
 	}
@@ -440,7 +440,7 @@ func TestSearchTools(t *testing.T) {
 	writeFixture(t, dir, "notes.txt", "Heading\n--pre=/bin/sh\nneedle\n", 0600)
 	writeFixture(t, dir, ".git/config.txt", "needle private marker", 0600)
 	writeFixture(t, dir, "nested/.git/hidden.txt", "needle nested marker", 0600)
-	writeFixture(t, dir, "credentials.toml", "needle credentials marker", 0600)
+	writeFixture(t, dir, "credentials.toml", "needle fixture", 0600)
 	cfg := sandbox.Config{Backend: "none"}
 	t.Run("grep", func(t *testing.T) {
 		if _, err := exec.LookPath("rg"); err != nil {
@@ -448,7 +448,7 @@ func TestSearchTools(t *testing.T) {
 		}
 		grep := NewGrep(cfg, roots)
 		result := execute(t, t.Context(), grep, map[string]any{"path": ".", "pattern": "needle", "include": "*"})
-		requireText(t, result.Text, "notes.txt:3:needle")
+		requireText(t, result.Text, "notes.txt:3:needle", "credentials.toml:1:needle fixture")
 		if strings.Contains(result.Text, "marker") || strings.Contains(result.Text, ".git") {
 			t.Fatalf("grep returned protected contents: %s", result.Text)
 		}
@@ -467,6 +467,7 @@ func TestSearchTools(t *testing.T) {
 		if strings.Contains(result.Text, ".git") {
 			t.Fatalf("glob returned protected paths: %s", result.Text)
 		}
+		requireText(t, execute(t, t.Context(), glob, map[string]any{"pattern": "*.toml"}).Text, "credentials.toml")
 		result = execute(t, t.Context(), glob, map[string]any{"pattern": "--pre=/bin/sh"})
 		requireText(t, result.Text, "No matches.")
 	})

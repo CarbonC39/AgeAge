@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"ageage/internal/policy"
@@ -48,12 +49,8 @@ func NewGrep(cfg sandbox.Config, roots *RootSet) policy.Tool {
 					}
 					argv = append(argv, "--glob", args.Include)
 				}
-				argv = append(argv, "--glob", "!.git/**", "--glob", "!**/.git", "--glob", "!**/.git/**")
 				argv = append(argv, "--iglob", "!**/.git", "--iglob", "!**/.git/**")
-				for _, name := range protectedNames[1:] {
-					argv = append(argv, "--iglob", "!**/"+name, "--iglob", "!**/"+name+"/**")
-				}
-				return runSearch(ctx, cfg, path, append(argv, "--", args.Pattern, path), true)
+				return runSearch(ctx, cfg, roots, path, append(argv, "--", args.Pattern, path), true)
 			}},
 		classify: func(args grepArgs) (policy.ActionInfo, error) {
 			return classifySearch(meta, roots, args.Path, false)
@@ -87,14 +84,11 @@ func NewGlob(cfg sandbox.Config, roots *RootSet) policy.Tool {
 				if limit == 0 {
 					limit = 200
 				}
-				argv := []string{exe, "--glob", "--color=never", "--exclude", ".git", fmt.Sprintf("--max-results=%d", limit)}
-				for _, name := range protectedNames[1:] {
-					argv = append(argv, "--exclude", name)
-				}
+				argv := []string{exe, "--glob", "--color=never", "--exclude", ".[gG][iI][tT]", fmt.Sprintf("--max-results=%d", limit)}
 				if args.Type != "" && args.Type != "any" {
 					argv = append(argv, "--type", args.Type)
 				}
-				return runSearch(ctx, cfg, path, append(argv, "--", args.Pattern, path), false)
+				return runSearch(ctx, cfg, roots, path, append(argv, "--", args.Pattern, path), false)
 			}},
 		classify: func(args globArgs) (policy.ActionInfo, error) {
 			return classifySearch(meta, roots, args.Path, true)
@@ -152,17 +146,61 @@ func searchPath(roots *RootSet, path string, directory bool) (string, error) {
 	}
 	if info.IsDir() {
 		for _, protected := range append([]string{roots.configDir}, roots.protected...) {
-			if protected != "" && within(resolved, protected) {
+			if protected != "" && policy.WithinProtectedPath(resolved, protected) {
 				return "", fail(policy.PermissionDenied, "The directory contains a protected path. Choose a narrower path.")
 			}
 		}
 	} else if directory || !info.Mode().IsRegular() {
 		return "", fail(policy.InvalidArgs, "The search path must name a permitted directory or regular file.")
+	} else if err := checkProtectedFile(info, roots.protected); err != nil {
+		return "", err
 	}
 	return resolved, nil
 }
 
-func runSearch(ctx context.Context, cfg sandbox.Config, path string, args []string, grep bool) (policy.ToolResult, error) {
+// rg and fd walk the directory outside RootSet. Check for aliases only
+// when an instance file actually has additional links on the host.
+func checkSearchLinks(ctx context.Context, dir string, protected []string) error {
+	var linked []os.FileInfo
+	for _, path := range protected {
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect protected file: %w", err)
+		}
+		if info.Mode().IsRegular() && mayHaveLinks(info) {
+			linked = append(linked, info)
+		}
+	}
+	if len(linked) == 0 {
+		return nil
+	}
+	return filepath.WalkDir(dir, func(_ string, entry os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || !entry.Type().IsRegular() {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		for _, target := range linked {
+			if os.SameFile(info, target) {
+				return fail(policy.PermissionDenied, "The directory contains a link to a protected instance file. Choose a narrower path.")
+			}
+		}
+		return nil
+	})
+}
+
+func runSearch(ctx context.Context, cfg sandbox.Config, roots *RootSet, path string, args []string, grep bool) (policy.ToolResult, error) {
+	if err := checkSearchLinks(ctx, path, roots.protected); err != nil {
+		return policy.ToolResult{}, err
+	}
 	cfg.RO, cfg.RW = nil, nil
 	spec := sandbox.RunSpec{Args: args}
 	if cfg.Backend == "bwrap" {

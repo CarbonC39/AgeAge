@@ -17,7 +17,7 @@ Always-on tools stay minimal to keep schema overhead low and prompt cache hit ra
 
 ## Permissions & Approvals
 - Every call passes: hard boundary -> parent/child intersection -> normalization -> risk class -> `[[permissions]]` -> approval -> scoped credential injection -> redaction.
-- `.git/**`, `$CONFIG` (except an explicitly granted single `$CONFIG/config.toml`), `$DATA/MEMORY.md`, `master.key`, `credentials.toml`, `ageage.db`, `instance.lock`, and `daemon.sock` are blocked from ordinary tools.
+- File tools block `.git` paths everywhere. They also block this instance’s config and runtime directories, database and sidecars, staging directory, and `$DATA/MEMORY.md`. An explicit file grant can allow `$CONFIG/config.toml`. Unrelated workspace files with matching names are allowed within their grants.
 - When a call requires approval, an independent Matrix card (e.g. `#7F2`) is sent to `approver_users`.
   - Reply `y` (allow once), `a` (allow scope for session, omitted for high-risk/untrusted-MCP/cross-domain actions), or `n` (deny).
   - Bare `y`/`a`/`n` works only when exactly one request is pending in that room/thread/session; otherwise reply directly to the card or include `#<ID>`.

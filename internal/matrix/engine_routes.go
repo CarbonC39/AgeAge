@@ -1,6 +1,7 @@
 package matrix
 
 import (
+	"ageage/internal/config"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,10 @@ type answerTask struct {
 	cancel context.CancelFunc
 }
 
+func canTrigger(cfg config.MatrixConfig, sender string, cmd Command) bool {
+	return slices.Contains(cfg.TriggerUsers, sender) || (cmd.Name != "" && slices.Contains(cfg.AdminUsers, sender))
+}
+
 func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMessage) {
 	var skills, workflows []string
 	if e.runtime != nil && len(messages) != 0 {
@@ -51,12 +56,12 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 		if e.checkRoom(ctx, msg.room) != nil {
 			continue
 		}
-		trigger := slices.Contains(cfg.TriggerUsers, msg.sender)
+		msg.command = ParseCommand(msg.text)
+		trigger := canTrigger(cfg, msg.sender, msg.command)
 		approver := slices.Contains(cfg.ApproverUsers, msg.sender)
 		if !trigger && !approver {
 			continue
 		}
-		msg.command = ParseCommand(msg.text)
 		if msg.command.stop() && trigger {
 			e.stop(ctx, msg)
 			for j := range candidates[:i] {
@@ -68,13 +73,20 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 		}
 
 		// Approval and question callbacks are scoped to the active session.
-		if (approver && e.approvals != nil && msg.text != "") || (trigger && e.askUser != nil) {
+		pending, tracksApprovals := e.approvals.(interface {
+			HasPendingApproval(room, thread, session string) bool
+		})
+		checkPending := trigger && !approver && tracksApprovals && msg.attachment == nil && approvalToken(msg.text)
+		if checkPending || (approver && e.approvals != nil && msg.text != "") || (trigger && e.askUser != nil) {
 			session, err := e.activeSession(ctx, msg.scope)
 			if err != nil {
 				e.logger.Warn("Matrix session lookup failed", "error", err)
 				continue
 			}
 			if session.ID != "" {
+				if checkPending && pending.HasPendingApproval(msg.room, msg.thread, session.ID) {
+					continue
+				}
 				if approver && e.approvals != nil && msg.text != "" {
 					handled, reply := e.approvals.ResolveReply(msg.room, msg.thread, session.ID, msg.sender, msg.replyTo, msg.text)
 					if handled {
@@ -89,7 +101,7 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 				}
 			}
 		}
-		if !trigger || (e.approvals != nil && !approver && msg.attachment == nil && approvalToken(msg.text)) {
+		if !trigger {
 			continue
 		}
 		msg.skill, msg.workflow = msg.command.extension(skills, workflows)
@@ -335,14 +347,19 @@ func (e *Engine) enqueue(key scope, job turnJob, exclusive bool) {
 		return
 	}
 	if slot := e.slots[key]; slot != nil {
-		busy := exclusive || slot.ctx.Err() != nil
+		full := len(slot.queue) >= 16
+		busy := exclusive || slot.ctx.Err() != nil || full
 		if !busy {
 			slot.queue = append(slot.queue, job)
 		}
 		e.mu.Unlock()
 		if busy {
 			e.launch(func(ctx context.Context) {
-				e.reply(ctx, job.input, "busy", FormattedMessage{Body: "This session is busy. Use !stop first."})
+				message := "This session is busy. Use !stop first."
+				if full {
+					message = "This session is busy and its queue is full. Try again later."
+				}
+				e.reply(ctx, job.input, "busy", FormattedMessage{Body: message})
 			})
 		}
 		return
@@ -371,7 +388,7 @@ func (e *Engine) runQueue(key scope, slot *runSlot) {
 		slot.sessionID = ""
 		e.mu.Unlock()
 		cfg := e.configSnapshot()
-		if !slices.Contains(cfg.TriggerUsers, job.input.SenderID) || e.checkRoom(slot.ctx, key.room) != nil {
+		if !canTrigger(cfg, job.input.SenderID, job.command) || e.checkRoom(slot.ctx, key.room) != nil {
 			continue
 		}
 		entry, found, err := e.db.GetRoomEvent(slot.ctx, key.room, job.input.EventID)
@@ -446,7 +463,7 @@ func splitArgument(args string) (string, string) {
 func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (FormattedMessage, error) {
 	key := scope{input.RoomID, input.ThreadID}
 	cfg := e.configSnapshot()
-	if !slices.Contains(cfg.TriggerUsers, input.SenderID) || e.checkRoom(ctx, input.RoomID) != nil {
+	if !canTrigger(cfg, input.SenderID, cmd) || e.checkRoom(ctx, input.RoomID) != nil {
 		return FormattedMessage{}, nil
 	}
 	body := func(text string) (FormattedMessage, error) { return FormattedMessage{Body: text}, nil }
@@ -471,7 +488,7 @@ func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (For
 		e.reloadMu.Lock()
 		defer e.reloadMu.Unlock()
 		cfg := e.configSnapshot()
-		if !slices.Contains(cfg.TriggerUsers, input.SenderID) || !slices.Contains(cfg.AdminUsers, input.SenderID) {
+		if !slices.Contains(cfg.AdminUsers, input.SenderID) {
 			return body("Only Matrix administrators can use !reload.")
 		}
 		if e.runtime == nil {

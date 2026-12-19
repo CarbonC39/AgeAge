@@ -2,8 +2,13 @@ package matrix
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"strconv"
+
 	"fmt"
 	"html"
+	"maunium.net/go/mautrix"
 	"regexp"
 	"strings"
 	"sync"
@@ -104,6 +109,7 @@ type ProgressCard struct {
 	overflow    int
 	todos       []TodoItem
 	dirty       bool
+	nextAllowed time.Time
 	lastFlush   time.Time
 	createTimer *time.Timer
 	editTimer   *time.Timer
@@ -220,11 +226,31 @@ func (c *ProgressCard) Finish(ctx context.Context, summary string) {
 	c.mu.Lock()
 	eventID := c.eventID
 	msg := c.renderLocked()
+	nextAllowed := c.nextAllowed
 	c.dirty = false
 	c.mu.Unlock()
 
 	if eventID != "" && c.editFn != nil {
-		_ = c.editFn(ctx, eventID, progressMsgType, msg)
+		ctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		defer cancel()
+		for {
+			if wait := time.Until(nextAllowed); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+			err := c.editFn(ctx, eventID, progressMsgType, msg)
+			now := time.Now()
+			delay := matrixRetryDelay(err, now)
+			if delay <= 0 || ctx.Err() != nil {
+				return
+			}
+			nextAllowed = now.Add(delay)
+		}
 	}
 }
 
@@ -236,6 +262,9 @@ func (c *ProgressCard) EventID() string {
 }
 
 func (c *ProgressCard) onCreateTimer() {
+	c.mu.Lock()
+	c.createTimer = nil
+	c.mu.Unlock()
 	c.flush(c.baseCtx, true)
 }
 
@@ -254,11 +283,65 @@ func (c *ProgressCard) scheduleEditLocked() {
 	if c.editTimer != nil || c.done {
 		return
 	}
-	wait := c.editInterval - time.Since(c.lastFlush)
+	wait := max(time.Until(c.nextAllowed), c.editInterval-time.Since(c.lastFlush))
 	if wait < 0 {
 		wait = 0
 	}
 	c.editTimer = time.AfterFunc(wait, c.onEditTimer)
+}
+
+func (c *ProgressCard) retryFlushLocked(wait time.Duration) {
+	if c.eventID == "" {
+		if c.createTimer == nil {
+			c.createTimer = time.AfterFunc(wait, c.onCreateTimer)
+		}
+	} else {
+		c.scheduleEditLocked()
+	}
+}
+
+func matrixRetryDelay(err error, now time.Time) time.Duration {
+	var response mautrix.RespError
+	var httpErr mautrix.HTTPError
+	var responsePtr *mautrix.RespError
+	var httpPtr *mautrix.HTTPError
+	if errors.As(err, &httpPtr) {
+		httpErr = *httpPtr
+	} else {
+		errors.As(err, &httpErr)
+	}
+	if errors.As(err, &responsePtr) {
+		response = *responsePtr
+	} else {
+		errors.As(err, &response)
+	}
+	if httpErr.RespError != nil {
+		response = *httpErr.RespError
+	}
+	if !httpErr.IsStatus(http.StatusTooManyRequests) && response.StatusCode != http.StatusTooManyRequests && response.ErrCode != "M_LIMIT_EXCEEDED" {
+		return 0
+	}
+	var delay time.Duration
+	if ms, e := strconv.ParseFloat(fmt.Sprint(response.ExtraData["retry_after_ms"]), 64); e == nil && ms > 0 && ms < float64((1<<63-1)/time.Millisecond) {
+		delay = time.Duration(ms * float64(time.Millisecond))
+	}
+	header := http.Header{}
+	for name, value := range response.ExtraHeader {
+		header.Set(name, value)
+	}
+	if httpErr.Response != nil && httpErr.Response.Header.Get("Retry-After") != "" {
+		header.Set("Retry-After", httpErr.Response.Header.Get("Retry-After"))
+	}
+	value := header.Get("Retry-After")
+	if seconds, e := strconv.ParseInt(value, 10, 64); e == nil && seconds > 0 && seconds <= (1<<63-1)/int64(time.Second) {
+		delay = max(delay, time.Duration(seconds)*time.Second)
+	} else if deadline, e := http.ParseTime(value); e == nil {
+		delay = max(delay, deadline.Sub(now))
+	}
+	if delay <= 0 {
+		return 5 * time.Second
+	}
+	return delay
 }
 
 func (c *ProgressCard) flush(ctx context.Context, fromCreateTimer bool) {
@@ -266,11 +349,16 @@ func (c *ProgressCard) flush(ctx context.Context, fromCreateTimer bool) {
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
-	if c.done {
+	if c.done || ctx.Err() != nil {
 		c.mu.Unlock()
 		return
 	}
 	if fromCreateTimer && c.eventID != "" {
+		c.mu.Unlock()
+		return
+	}
+	if wait := time.Until(c.nextAllowed); wait > 0 {
+		c.retryFlushLocked(wait)
 		c.mu.Unlock()
 		return
 	}
@@ -285,6 +373,7 @@ func (c *ProgressCard) flush(ctx context.Context, fromCreateTimer bool) {
 		}
 		id, err := c.sendFn(ctx, progressMsgType, msg)
 		if err != nil || id == "" {
+			c.recordFlush(err)
 			return
 		}
 		c.mu.Lock()
@@ -301,10 +390,21 @@ func (c *ProgressCard) flush(ctx context.Context, fromCreateTimer bool) {
 	if c.editFn == nil {
 		return
 	}
-	_ = c.editFn(ctx, eventID, progressMsgType, msg)
+	c.recordFlush(c.editFn(ctx, eventID, progressMsgType, msg))
+}
 
+func (c *ProgressCard) recordFlush(err error) {
 	c.mu.Lock()
 	c.lastFlush = time.Now()
+	if delay := matrixRetryDelay(err, c.lastFlush); delay > 0 {
+		c.nextAllowed = c.lastFlush.Add(delay)
+		c.dirty = true
+		if !c.done {
+			c.retryFlushLocked(delay)
+		}
+		c.mu.Unlock()
+		return
+	}
 	if c.dirty && !c.done {
 		c.scheduleEditLocked()
 	}
@@ -376,7 +476,6 @@ func (c *ProgressCard) applyEventLocked(ev ProgressEvent) {
 		} else {
 			c.summary = "Done"
 		}
-		c.done = true
 	default:
 		if label != "" {
 			c.summary = label
@@ -410,17 +509,23 @@ func (c *ProgressCard) renderLocked() FormattedMessage {
 		}
 	}
 
-	var rich strings.Builder
+	var rich, plain strings.Builder
+	plain.WriteString(summary)
 	rich.WriteString("<details><summary>")
 	rich.WriteString(html.EscapeString(summary))
 	rich.WriteString("</summary>")
 
 	if c.overflow > 0 {
 		fmt.Fprintf(&rich, "<p><em>(+%d earlier steps)</em></p>", c.overflow)
+		fmt.Fprintf(&plain, "\n(+%d earlier steps)", c.overflow)
 	}
 	if len(c.entries) > 0 {
 		rich.WriteString("<ul>")
 		for _, e := range c.entries {
+			fmt.Fprintf(&plain, "\n- %s [%s]", e.Label, e.Status)
+			if e.Detail != "" {
+				fmt.Fprintf(&plain, ": %s", e.Detail)
+			}
 			rich.WriteString("<li>")
 			if e.Label != "" {
 				rich.WriteString(html.EscapeString(e.Label))
@@ -439,8 +544,10 @@ func (c *ProgressCard) renderLocked() FormattedMessage {
 		rich.WriteString("</ul>")
 	}
 	if len(c.todos) > 0 {
+		plain.WriteString("\nTodos")
 		rich.WriteString("<p><strong>Todos</strong></p><ul>")
 		for _, t := range c.todos {
+			fmt.Fprintf(&plain, "\n- [%s] %s", t.Status, t.Task)
 			fmt.Fprintf(&rich, "<li>[%s] %s</li>", html.EscapeString(t.Status), html.EscapeString(t.Task))
 		}
 		rich.WriteString("</ul>")
@@ -448,7 +555,7 @@ func (c *ProgressCard) renderLocked() FormattedMessage {
 	rich.WriteString("</details>")
 
 	return FormattedMessage{
-		Body: summary,
+		Body: plain.String(),
 		HTML: rich.String(),
 	}
 }

@@ -457,7 +457,7 @@ func (e *Engine) SendFile(ctx context.Context, roomID, threadID, replyToID, file
 	return e.send(ctx, roomID, event.EventMessage, transactionID(roomID, "file", mxc), payload)
 }
 
-// FetchThreadRoot returns a thread root from a sender explicitly approved for observation.
+// FetchThreadRoot returns a thread root from a trusted room sender.
 func (e *Engine) FetchThreadRoot(ctx context.Context, roomID, rootEventID string) (string, error) {
 	ctx, finish, err := e.begin(ctx)
 	if err != nil {
@@ -467,8 +467,19 @@ func (e *Engine) FetchThreadRoot(ctx context.Context, roomID, rootEventID string
 	if err := e.checkRoom(ctx, roomID); err != nil {
 		return "", err
 	}
-	if len(e.configSnapshot().ObserveUsers) == 0 {
-		return "", errors.New("Matrix room observation is disabled")
+	allowed := func(sender string) bool {
+		cfg := e.configSnapshot()
+		return sender == e.bot || slices.Contains(cfg.AdminUsers, sender) || slices.Contains(cfg.TriggerUsers, sender) || slices.Contains(cfg.ObserveUsers, sender)
+	}
+	entry, found, err := e.db.GetRoomEvent(ctx, roomID, rootEventID)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		if entry.Redacted || !allowed(entry.SenderID) {
+			return "", errors.New("Matrix thread root is unavailable for observation")
+		}
+		return entry.Body, nil
 	}
 	evt, err := e.transport.GetEvent(ctx, id.RoomID(roomID), id.EventID(rootEventID))
 	if err != nil {
@@ -478,7 +489,7 @@ func (e *Engine) FetchThreadRoot(ctx context.Context, roomID, rootEventID string
 		return "", err
 	}
 	if evt == nil || evt.Unsigned.RedactedBecause != nil || (evt.RoomID != "" && string(evt.RoomID) != roomID) ||
-		!slices.Contains(e.configSnapshot().ObserveUsers, string(evt.Sender)) {
+		!allowed(string(evt.Sender)) {
 		return "", errors.New("Matrix thread root is unavailable for observation")
 	}
 	content, ok := parsed(evt).(*event.MessageEventContent)

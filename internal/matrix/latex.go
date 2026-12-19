@@ -9,7 +9,55 @@ func ConvertLatex(s string) string {
 	if !strings.Contains(s, `$\`) {
 		return s
 	}
-	return latexReplacer.Replace(s)
+	var out strings.Builder
+	plain := 0
+	for i := 0; i < len(s); {
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(s) && s[end] == '`' {
+			end++
+		}
+		width := end - i
+		lineStart := strings.LastIndexByte(s[:i], '\n') + 1
+		fence := width >= 3 && i-lineStart <= 3 && strings.Trim(s[lineStart:i], " ") == ""
+		closeAt := end
+		matched := false
+		for closeAt < len(s) {
+			delta := strings.IndexByte(s[closeAt:], '`')
+			if delta < 0 {
+				closeAt = len(s)
+				break
+			}
+			start := closeAt + delta
+			closeAt = start + 1
+			for closeAt < len(s) && s[closeAt] == '`' {
+				closeAt++
+			}
+			if !fence && closeAt-start == width {
+				matched = true
+				break
+			}
+			if fence && closeAt-start >= width {
+				startLine := strings.LastIndexByte(s[:start], '\n') + 1
+				rest, _, _ := strings.Cut(s[closeAt:], "\n")
+				if startLine > lineStart && start-startLine <= 3 && strings.Trim(s[startLine:start], " ") == "" && strings.TrimSpace(rest) == "" {
+					break
+				}
+			}
+		}
+		if !fence && !matched {
+			i = end
+			continue
+		}
+		out.WriteString(latexReplacer.Replace(s[plain:i]))
+		out.WriteString(s[i:closeAt])
+		plain, i = closeAt, closeAt
+	}
+	out.WriteString(latexReplacer.Replace(s[plain:]))
+	return out.String()
 }
 
 var latexReplacer = strings.NewReplacer(

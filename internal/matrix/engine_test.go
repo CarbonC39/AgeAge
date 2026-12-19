@@ -751,6 +751,7 @@ func TestMediaRedirectAndLimits(t *testing.T) {
 		w.(http.Flusher).Flush()
 		io.WriteString(w, "abcdef")
 	})
+	media.externalTransport = media.Client.Client.Transport
 	cancelled := errors.New("external media denied")
 	media.ValidateURL = func(_ context.Context, target *url.URL) error {
 		validates.Add(1)
@@ -885,7 +886,7 @@ func TestFetchThreadRootObservationScope(t *testing.T) {
 	r := newRig(t, nil)
 	r.tr.events = map[id.EventID]*event.Event{
 		"$observed": textEvent(t, "$observed", testObserver, "Thread topic"),
-		"$other":    textEvent(t, "$other", testUser, "Private text"),
+		"$other":    textEvent(t, "$other", "@unknown:example.org", "Private text"),
 	}
 	body, err := r.e.FetchThreadRoot(t.Context(), testRoom, "$observed")
 	requireOK(t, err)
@@ -989,4 +990,57 @@ func TestReplayAfterRoomLogRetention(t *testing.T) {
 	closeTestEngine(t, r.e)
 	noValue(t, r.tr.sends)
 	r.entry(t, "$latest")
+}
+
+func TestEncryptionRequiresUnredactedRoomState(t *testing.T) {
+	empty, other := "", "other"
+	s := roomState{}
+	s.apply([]*event.Event{
+		{Type: event.StateEncryption},
+		{Type: event.StateEncryption, StateKey: &other},
+		{Type: event.StateEncryption, StateKey: &empty, Unsigned: event.Unsigned{RedactedBecause: &event.Event{}}},
+	})
+	if s.Encrypted {
+		t.Fatal("invalid encryption event disabled room")
+	}
+	s.apply([]*event.Event{{Type: event.StateEncryption, StateKey: &empty}})
+	if !s.Encrypted {
+		t.Fatal("valid encryption state was ignored")
+	}
+}
+
+func TestTriggerCanSendApprovalTokenWithoutPendingApproval(t *testing.T) {
+	r := newRig(t, func(opts *EngineOptions) {
+		opts.Approvals = &testApproval{}
+	})
+	r.sync(t, 2)
+	r.sync(t, 2, textEvent(t, "$ordinary-y", testUser, "y"))
+	if turn := receive(t, r.rt.turns); turn.Text != "y" {
+		t.Fatalf("turn text=%q", turn.Text)
+	}
+}
+
+func TestAdminCommandsWithoutTriggerMembership(t *testing.T) {
+	r := newRig(t, func(opts *EngineOptions) {
+		opts.Config.TriggerUsers = nil
+		opts.Config.AdminUsers = []string{testUser}
+	})
+	r.sync(t, 4)
+	r.sync(t, 4, textEvent(t, "$admin-reload", testUser, "!reload"))
+	if body := waitMessage(t, r)["body"].(string); !strings.Contains(body, "Reload succeeded") {
+		t.Fatalf("reload reply=%q", body)
+	}
+	r.sync(t, 4, textEvent(t, "$admin-help", testUser, "!help"))
+	if body := waitMessage(t, r)["body"].(string); !strings.Contains(body, "!help") {
+		t.Fatalf("help reply=%q", body)
+	}
+}
+
+func TestFetchThreadRootUsesLocalLogWithoutObservers(t *testing.T) {
+	r := newRig(t, func(opts *EngineOptions) { opts.Config.ObserveUsers = nil })
+	r.sync(t, 4, textEvent(t, "$cached-root", testUser, "Cached thread root"))
+	got, err := r.e.FetchThreadRoot(t.Context(), testRoom, "$cached-root")
+	if err != nil || got != "Cached thread root" {
+		t.Fatalf("root=%q error=%v", got, err)
+	}
 }

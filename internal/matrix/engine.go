@@ -540,11 +540,11 @@ func (s *roomState) apply(events []*event.Event) {
 		if evt == nil {
 			continue
 		}
-		if evt.Type.Type == event.StateEncryption.Type {
-			s.Encrypted = true
+		if evt.StateKey == nil || evt.Unsigned.RedactedBecause != nil {
 			continue
 		}
-		if evt.StateKey == nil || evt.Unsigned.RedactedBecause != nil {
+		if *evt.StateKey == "" && evt.Type.Type == event.StateEncryption.Type {
+			s.Encrypted = true
 			continue
 		}
 		switch content := parsed(evt).(type) {

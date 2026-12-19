@@ -3,6 +3,7 @@ package matrix
 import (
 	"context"
 	"errors"
+	"maunium.net/go/mautrix"
 	"strings"
 	"sync"
 	"testing"
@@ -240,6 +241,7 @@ func TestProgressCardDetailsEscapingCapAndTerminalLock(t *testing.T) {
 	card.Record(ProgressEvent{Kind: ProgressPlanUpdated, Label: "Running plan", Todos: []TodoItem{{Task: "<b>verify</b>", Status: "in_progress"}}})
 
 	time.Sleep(90 * time.Millisecond)
+	card.Record(ProgressEvent{Kind: ProgressDone, Label: "Completed"})
 	card.Finish(context.Background(), "Completed <ok>")
 
 	mu.Lock()
@@ -264,7 +266,7 @@ func TestProgressCardDetailsEscapingCapAndTerminalLock(t *testing.T) {
 		}
 	}
 	last := edits[len(edits)-1]
-	if last.Body != "Completed <ok>" {
+	if !strings.HasPrefix(last.Body, "Completed <ok>") || !strings.Contains(last.Body, "[in_progress] <b>verify</b>") || !strings.Contains(last.Body, "token=[redacted]") {
 		t.Fatalf("unexpected fallback body: %q", last.Body)
 	}
 	if !strings.HasPrefix(last.HTML, "<details><summary>Completed &lt;ok&gt;</summary>") {
@@ -330,5 +332,32 @@ func TestProgressCardErrorResilienceAndModes(t *testing.T) {
 	offCard.Finish(context.Background(), "Done")
 	if offCalls != 0 {
 		t.Fatalf("off mode must not call SendFn, got %d", offCalls)
+	}
+}
+
+func TestProgressFlushRateLimit(t *testing.T) {
+	card := NewProgressCard(t.Context(), ProgressCardConfig{
+		Mode: ProgressModeDetails,
+		SendFn: func(context.Context, string, FormattedMessage) (string, error) {
+			return "", mautrix.RespError{ErrCode: "M_LIMIT_EXCEEDED", ExtraData: map[string]any{"retry_after_ms": float64(30000)}}
+		},
+	})
+	card.flush(t.Context(), false)
+	card.mu.Lock()
+	remaining := time.Until(card.nextAllowed)
+	queued := card.createTimer != nil
+	card.mu.Unlock()
+	card.Finish(t.Context(), "Done")
+	if remaining < 29*time.Second || !queued {
+		t.Fatalf("remaining=%v queued=%v", remaining, queued)
+	}
+}
+
+func TestConvertLatexPreservesCode(t *testing.T) {
+	math := `$\alpha$`
+	span := "`" + math + "`"
+	fence := "```text\n" + math + "\n```"
+	if got := ConvertLatex(math + " " + span + "\n" + fence + "\n" + math); got != "α "+span+"\n"+fence+"\nα" {
+		t.Fatalf("converted to %q", got)
 	}
 }

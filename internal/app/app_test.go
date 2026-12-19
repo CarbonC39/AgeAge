@@ -394,8 +394,8 @@ func TestMatrixBridges(t *testing.T) {
 	if handled, _ := cb.ResolveReply(room, thread, session.ID, requester, card, "y"); handled {
 		t.Fatal("non-approver resolved approval")
 	}
-	if handled, feedback := cb.ResolveReply(room, thread, session.ID, approver, "$other", "y"); !handled || feedback == "" {
-		t.Fatal("rejected reply was not consumed with feedback")
+	if handled, feedback := cb.ResolveReply(room, thread, session.ID, approver, "$other", "y"); handled || feedback != "" {
+		t.Fatal("ordinary reply was consumed as approval")
 	}
 	for _, reply := range []string{"a", "y #BAD"} {
 		if handled, feedback := cb.ResolveReply(room, thread, session.ID, approver, card, reply); !handled || feedback == "" {

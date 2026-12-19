@@ -95,16 +95,18 @@ func (a *application) sendApproval(ctx context.Context, req policy.ApprovalReque
 		req.RunID+req.RequestID, matrix.FormatApprovalCard(card))
 }
 
-func (cb matrixCallbacks) HasPendingApproval(room, thread, session string) bool {
-	return cb.approvals.HasPending(room, thread, session)
+func (cb matrixCallbacks) PendingCardThread(room, eventID string) (string, bool) {
+	return cb.approvals.PendingCardThread(room, eventID)
 }
 
 func (cb matrixCallbacks) ResolveReply(room, thread, session, sender, replyTo, text string) (bool, string) {
-	words := strings.Fields(strings.ToLower(text))
-	if (replyTo == "" && len(words) == 1) || !cb.approvals.IsApprover(sender) || !cb.approvals.HasPending(room, thread, session) || !slices.ContainsFunc(words, func(word string) bool {
-		return word == "y" || word == "n" || word == "a"
-	}) || len(words) > 2 || (len(words) == 2 && !slices.ContainsFunc(words, func(word string) bool { return strings.HasPrefix(word, "#") })) {
+	if !matrix.IsApprovalReply(replyTo, text) || !cb.approvals.IsApprover(sender) || !cb.approvals.HasPending(room, thread, session) {
 		return false, ""
+	}
+	if len(strings.Fields(text)) == 1 {
+		if target, ok := cb.PendingCardThread(room, replyTo); !ok || target != thread {
+			return false, ""
+		}
 	}
 	err := cb.approvals.Resolve(policy.ApprovalReply{RoomID: room, ThreadID: thread, SessionID: session,
 		SenderID: sender, ReplyToEventID: replyTo, Body: text})

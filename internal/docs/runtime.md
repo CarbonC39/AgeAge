@@ -20,7 +20,7 @@ Always-on tools stay minimal to keep schema overhead low and prompt cache hit ra
 - File tools block `.git` paths everywhere. They also block this instance’s config and runtime directories, database and sidecars, staging directory, and `$DATA/MEMORY.md`. An explicit file grant can allow `$CONFIG/config.toml`. Unrelated workspace files with matching names are allowed within their grants.
 - When a call requires approval, an independent Matrix card (e.g. `#7F2`) is sent to `approver_users`.
   - Reply `y` (allow once), `a` (allow scope for session, omitted for high-risk/untrusted-MCP/cross-domain actions), or `n` (deny).
-  - Bare `y`/`a`/`n` works only when exactly one request is pending in that room/thread/session; otherwise reply directly to the card or include `#<ID>`.
+  - React to the card with ✅ to allow once or ❌ to deny. For text decisions, reply directly to the card or include its `#ID`. Bare `y`/`a`/`n` follow ordinary chat routing.
 - Credentials are never auto-injected into `bash`.
 
 ## Attachments & Outbound Files

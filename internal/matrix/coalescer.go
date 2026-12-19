@@ -40,7 +40,8 @@ type logMetadata struct {
 type liveMessage struct {
 	senderScope
 	eventID, replyTo, text string
-	ingestSeq              int64
+	ingestSeq, originTS    int64
+	reaction               bool
 	msg                    *event.MessageEventContent
 	attachment             *Attachment
 	command                Command
@@ -49,9 +50,18 @@ type liveMessage struct {
 	askSession             string
 }
 
+const mergeWindow = 500 * time.Millisecond
+
+type groupKey struct {
+	scope
+	answerSession, answerSender string
+}
+
 type messageGroup struct {
-	first liveMessage
-	items []liveMessage
+	deadline time.Time
+	timer    *time.Timer
+	first    liveMessage
+	items    []liveMessage
 }
 
 type bufferedAttachment struct {
@@ -146,47 +156,95 @@ func (c *Coalescer) forgetEvent(roomID, eventID string) {
 	}
 }
 
-// groupMessages preserves timeline order within each answer or turn. Pending
-// questions have their own grouping scope, even if other senders interleave.
-func groupMessages(messages []liveMessage) []messageGroup {
-	type answerKey struct {
-		senderScope
-		session string
+// The fixed window bounds latency even for a continuous stream. Server
+// timestamps also separate distant events delivered in a single catch-up sync.
+func (g *messageGroup) accepts(now time.Time, msg liveMessage) bool {
+	first := g.items[0]
+	if !now.Before(g.deadline) || first.senderScope != msg.senderScope {
+		return false
 	}
-	var groups []messageGroup
-	answers := make(map[answerKey]int)
-	previous := -1
-	for _, msg := range messages {
-		if msg.eventID == "" {
-			previous = -1
+	if first.originTS != 0 && msg.originTS != 0 {
+		gap := msg.originTS - first.originTS
+		if gap < 0 || gap >= mergeWindow.Milliseconds() {
+			return false
+		}
+	}
+	return msg.askSession != "" || (first.replyTo == msg.replyTo && !(isCommand(g.first) && isCommand(msg)))
+}
+
+func (g *messageGroup) add(msg liveMessage) {
+	if len(g.items) == 0 || (msg.askSession == "" && msg.wake && (!g.first.wake || isCommand(msg) ||
+		(!isCommand(g.first) && g.first.attachment != nil && msg.attachment == nil))) {
+		g.first = msg
+	}
+	g.items = append(g.items, msg)
+}
+
+func (e *Engine) redactBuffered(room, eventID string) {
+	e.coalescer.forgetEvent(room, eventID)
+	for key, g := range e.groups {
+		if key.room != room {
 			continue
 		}
-		if msg.askSession != "" {
-			previous = -1
-			key := answerKey{msg.senderScope, msg.askSession}
-			if index, ok := answers[key]; ok {
-				groups[index].items = append(groups[index].items, msg)
-				continue
-			}
-			answers[key] = len(groups)
-		} else if previous >= 0 {
-			last := &groups[previous]
-			if last.first.senderScope == msg.senderScope && last.first.replyTo == msg.replyTo && !standalone(last.first) && !standalone(msg) &&
-				!(isCommand(last.first) && isCommand(msg)) {
-				last.items = append(last.items, msg)
-				if msg.wake && (!last.first.wake || isCommand(msg) ||
-					(!isCommand(last.first) && last.first.attachment != nil && msg.attachment == nil)) {
-					last.first = msg
-				}
-				continue
-			}
+		i := slices.IndexFunc(g.items, func(msg liveMessage) bool { return msg.eventID == eventID })
+		if i < 0 {
+			continue
 		}
-		if msg.askSession == "" {
-			previous = len(groups)
+		if len(g.items) == 1 {
+			e.discardGroup(key, "redaction")
+			return
 		}
-		groups = append(groups, messageGroup{first: msg, items: []liveMessage{msg}})
+		// Re-elect the trigger in case the redacted event supplied the mention or command.
+		items := slices.Delete(g.items, i, i+1)
+		g.items = items[:0]
+		for _, msg := range items {
+			g.add(msg)
+		}
+		return
 	}
-	return groups
+}
+
+// routeMu serializes timer delivery with commands, cancellation and sync.
+func (e *Engine) collect(now time.Time, msg liveMessage) {
+	key := groupKey{scope: msg.scope}
+	if msg.askSession != "" {
+		key.answerSession, key.answerSender = msg.askSession, msg.sender
+	} else if standalone(msg) {
+		e.flushGroup(key)
+		e.routeCommand(msg)
+		return
+	}
+	if g := e.groups[key]; g != nil {
+		if g.accepts(now, msg) {
+			g.add(msg)
+			return
+		}
+		e.flushGroup(key)
+	}
+	// Start the media TTL at arrival when there is no preceding prompt.
+	if !msg.wake && msg.askSession == "" && msg.attachment != nil && msg.text == "" {
+		e.coalescer.prepare(now, messageGroup{first: msg, items: []liveMessage{msg}})
+		return
+	}
+	if e.groups == nil {
+		e.groups = make(map[groupKey]*messageGroup)
+	}
+	g := &messageGroup{first: msg, items: []liveMessage{msg}, deadline: now.Add(mergeWindow)}
+	e.groups[key] = g
+	g.timer = time.AfterFunc(time.Until(g.deadline), func() {
+		e.routeMu.Lock()
+		defer e.routeMu.Unlock()
+		if e.groups[key] == g && e.ctx.Err() == nil {
+			e.flushGroup(key)
+		}
+	})
+}
+
+func (e *Engine) discardGroup(key groupKey, reason string) {
+	g := e.groups[key]
+	g.timer.Stop()
+	delete(e.groups, key)
+	e.logger.Debug("Matrix message group discarded", "event_id", g.first.eventID, "count", len(g.items), "reason", reason)
 }
 
 func isCommand(msg liveMessage) bool {

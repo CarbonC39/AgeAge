@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,7 @@ type RuntimeCallbacks interface {
 }
 
 type ApprovalCallbacks interface {
+	PendingCardThread(room, eventID string) (string, bool)
 	ResolveReply(roomID, threadID, sessionID, senderID, replyToEventID, text string) (handled bool, replyMsg string)
 }
 
@@ -125,6 +127,8 @@ type Engine struct {
 
 	syncing        atomic.Bool
 	coalescer      Coalescer
+	routeMu        sync.Mutex
+	groups         map[groupKey]*messageGroup
 	prev           map[string]string
 	since          string
 	recheckInvites bool
@@ -282,7 +286,12 @@ func (e *Engine) Close(ctx context.Context) error {
 		e.cancel()
 		go func() {
 			e.workers.Wait()
+			e.routeMu.Lock()
+			for key := range e.groups {
+				e.discardGroup(key, "shutdown")
+			}
 			e.coalescer.close()
+			e.routeMu.Unlock()
 			close(e.done)
 		}()
 	}
@@ -432,12 +441,18 @@ func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 	}
 	e.since = response.NextBatch
 	maps.Copy(e.prev, prev)
+	e.routeMu.Lock()
 	e.publishRoomState(updates, now)
+	for key := range e.groups {
+		if state := updates[key.room]; state.Left || state.Encrypted {
+			e.discardGroup(key, "room unavailable")
+		}
+	}
 
 	e.coalescer.expire(now)
 	for _, mutation := range mutations {
 		if mutation.Redact {
-			e.coalescer.forgetEvent(mutation.RoomID, mutation.TargetID)
+			e.redactBuffered(mutation.RoomID, mutation.TargetID)
 		}
 	}
 	messages := make([]liveMessage, 0, len(inserted))
@@ -448,11 +463,13 @@ func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 			continue
 		}
 		msg.ingestSeq = entry.IngestSeq
+		msg.originTS = entry.OriginTS
 		messages = append(messages, msg)
 	}
 	if !initial {
 		e.dispatch(ctx, now, messages)
 	}
+	e.routeMu.Unlock()
 	for _, invite := range invites {
 		cfg := e.configSnapshot()
 		if ctx.Err() != nil {
@@ -669,6 +686,26 @@ func (e *Engine) ingest(cfg config.MatrixConfig, roomID string, state roomState,
 		return entry, msg, mutation
 	}
 	role := e.trustRole(cfg, sender)
+	if evt.Type.Type == event.EventReaction.Type && e.approvals != nil && sender != e.bot && evt.Unsigned.RedactedBecause == nil && slices.Contains(cfg.ApproverUsers, sender) {
+		reaction, ok := parsed(evt).(*event.ReactionEventContent)
+		if !ok {
+			return entry, msg, mutation
+		}
+		target := string(reaction.RelatesTo.GetAnnotationID())
+		emoji := reaction.RelatesTo.GetAnnotationKey()
+		answer := map[string]string{"✅": "y", "❌": "n"}[strings.TrimSuffix(emoji, "\ufe0f")]
+		if target == "" || answer == "" {
+			return entry, msg, mutation
+		}
+		thread, ok := e.approvals.PendingCardThread(roomID, target)
+		if !ok {
+			return entry, msg, mutation
+		}
+		// Commit the annotation with the sync token for replay and redaction handling.
+		entry = store.RoomLogEvent{EventID: eventID, RoomID: roomID, ThreadID: thread, SenderID: sender, TrustRole: role, Body: emoji, OriginTS: evt.Timestamp}
+		msg = liveMessage{senderScope: senderScope{scope{roomID, thread}, sender}, eventID: eventID, replyTo: target, text: answer, reaction: true}
+		return entry, msg, mutation
+	}
 	if evt.Type.Type != event.EventMessage.Type || role == "" {
 		return entry, msg, mutation
 	}

@@ -130,6 +130,10 @@ type testApproval struct {
 	resolve func(sender, replyTo, text string) (bool, string)
 }
 
+func (a *testApproval) PendingCardThread(room, target string) (string, bool) {
+	return "$thread", room == testRoom && target == "$approval"
+}
+
 func (a *testApproval) ResolveReply(_, _, _, sender, replyTo, text string) (bool, string) {
 	a.calls.Add(1)
 	return a.resolve(sender, replyTo, text)
@@ -658,8 +662,8 @@ func TestApprovalAndAskUserRouting(t *testing.T) {
 	_, err := r.db.GetOrCreateActiveSession(t.Context(), testRoom, "")
 	requireOK(t, err)
 	r.sync(t, 4, textEvent(t, "$wrong-role", testUser, "y"), textEvent(t, "$ambiguous", testApprover, "y"))
-	if got := waitMessage(t, r)["body"]; got != "Reply to the approval card." {
-		t.Fatalf("approval callback reply = %q", got)
+	if approval.calls.Load() != 0 {
+		t.Fatal("bare letters reached approval callback")
 	}
 	ask.pending.Store(true)
 	r.sync(t, 4,
@@ -671,7 +675,7 @@ func TestApprovalAndAskUserRouting(t *testing.T) {
 	if answer.Text != "My answer" || len(answer.Attachments) != 1 || answer.SessionID == "" {
 		t.Fatalf("answer = %+v", answer)
 	}
-	if len(approvals) != 2 || approvals[1] != testApprover+" $approval y" {
+	if len(approvals) != 1 || approvals[0] != testApprover+" $approval y" {
 		t.Fatalf("approval callback arguments: %v", approvals)
 	}
 	noValue(t, r.rt.turns)
@@ -888,7 +892,7 @@ func TestReloadUpdatesApprovalPolicyBeforeLaterEvents(t *testing.T) {
 		cfg.ApproverUsers = []string{}
 		r.e.UpdateConfig(cfg, r.opts.Multimodal)
 	}
-	r.sync(t, 4, textEvent(t, "$reload", testUser, "!reload"), textEvent(t, "$restricted", testApprover, "y"))
+	r.sync(t, 4, textEvent(t, "$reload", testUser, "!reload"), textEvent(t, "$restricted", testApprover, "y #123"))
 	if got := waitMessage(t, r)["body"].(string); !strings.Contains(got, "Reload succeeded") || approval.calls.Load() != 0 {
 		t.Fatalf("reload result = %q, approval calls = %d", got, approval.calls.Load())
 	}
@@ -1021,11 +1025,13 @@ func TestEncryptionRequiresUnredactedRoomState(t *testing.T) {
 	}
 }
 
-func TestTriggerCanSendApprovalTokenWithoutPendingApproval(t *testing.T) {
+func TestTriggerCanSendBareApprovalToken(t *testing.T) {
 	r := newRig(t, func(opts *EngineOptions) {
 		opts.Approvals = &testApproval{}
 	})
 	r.sync(t, 2)
+	_, err := r.db.GetOrCreateActiveSession(t.Context(), testRoom, "")
+	requireOK(t, err)
 	r.sync(t, 2, textEvent(t, "$ordinary-y", testUser, "y"))
 	if turn := receive(t, r.rt.turns); turn.Text != "y" {
 		t.Fatalf("turn text=%q", turn.Text)
@@ -1117,5 +1123,94 @@ func TestReplyRejectsWrongRoomThreadAndRedactions(t *testing.T) {
 		if attachment != nil || input.ReplySender != "" || input.ReplyBody != "" {
 			t.Fatalf("accepted %s", target)
 		}
+	}
+}
+
+func TestStopQueuesExclusiveCommandDuringCleanup(t *testing.T) {
+	r := newRig(t, nil)
+	release := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+	}()
+	r.rt.run = func(ctx context.Context, _ TurnInput) (TurnOutput, error) {
+		<-ctx.Done()
+		<-release
+		return TurnOutput{}, ctx.Err()
+	}
+	r.sync(t, 2)
+	r.sync(t, 2, textEvent(t, "$long", testUser, "work"))
+	receive(t, r.rt.turns)
+	r.sync(t, 2, textEvent(t, "$stop", testUser, "!stop"), textEvent(t, "$clear", testUser, "!clear"))
+	if got := r.e.SyncStatus().BacklogEvents; got != 1 {
+		t.Fatalf("queued during cleanup = %d", got)
+	}
+	if got := waitMessage(t, r)["body"]; got != "Cancellation requested." {
+		t.Fatalf("stop = %q", got)
+	}
+	release <- struct{}{}
+	if got := waitMessage(t, r)["body"]; got != "Session history cleared." {
+		t.Fatalf("clear = %q", got)
+	}
+}
+
+func TestMergeWindowAcrossSyncsAndCatchUp(t *testing.T) {
+	r := newRig(t, nil)
+	r.sync(t, 2)
+	first := textEvent(t, "$one", testUser, "one")
+	second := textEvent(t, "$two", testUser, "two")
+	third := textEvent(t, "$three", testUser, "three")
+	first.Timestamp, second.Timestamp, third.Timestamp = 1000, 1100, 9000
+	r.sync(t, 2, first)
+	r.sync(t, 2, second, third)
+	for _, want := range []string{"one\ntwo", "three"} {
+		if got := receive(t, r.rt.turns).Text; got != want {
+			t.Fatalf("turn = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestApprovalReactions(t *testing.T) {
+	var decisions []string
+	approval := &testApproval{resolve: func(sender, target, text string) (bool, string) {
+		decisions = append(decisions, sender+" "+target+" "+text)
+		return true, ""
+	}}
+	r := newRig(t, func(opts *EngineOptions) { opts.Approvals = approval })
+	r.sync(t, 2)
+	_, err := r.db.GetOrCreateActiveSession(t.Context(), testRoom, "$thread")
+	requireOK(t, err)
+	reaction := func(eventID, sender, target, key string) *event.Event {
+		return jsonEvent(t, eventJSON(eventID, sender, "m.reaction", fmt.Sprintf(`{"m.relates_to":{"rel_type":"m.annotation","event_id":%q,"key":%q}}`, target, key)))
+	}
+	yes := reaction("$yes", testApprover, "$approval", "✅")
+	r.sync(t, 2, reaction("$user", testUser, "$approval", "✅"), reaction("$other", testApprover, "$other", "✅"), reaction("$unknown", testApprover, "$approval", "👍"), yes)
+	r.sync(t, 2, yes, reaction("$no", testApprover, "$approval", "❌"))
+	if len(decisions) != 2 || decisions[0] != testApprover+" $approval y" || decisions[1] != testApprover+" $approval n" {
+		t.Fatalf("decisions = %v", decisions)
+	}
+}
+
+func TestRedactionDuringMergePreservesOtherMessages(t *testing.T) {
+	r := newRig(t, nil)
+	r.sync(t, 2)
+	r.sync(t, 2, textEvent(t, "$drop", testUser, "drop"), textEvent(t, "$keep", testUser, "keep"))
+	r.sync(t, 2, jsonEvent(t, eventJSON("$redact", testUser, "m.room.redaction", `{"redacts":"$drop"}`)))
+	if got := receive(t, r.rt.turns); got.Text != "keep" || got.EventID != "$keep" {
+		t.Fatalf("turn = %+v", got)
+	}
+}
+
+func TestExpiredAnswerGetsFeedback(t *testing.T) {
+	ask := &testAsk{}
+	r := newRig(t, func(opts *EngineOptions) { opts.AskUser = ask })
+	r.sync(t, 2)
+	session, err := r.db.GetOrCreateActiveSession(t.Context(), testRoom, "")
+	requireOK(t, err)
+	r.e.startAnswer(scope{room: testRoom}, turnJob{input: TurnInput{RoomID: testRoom, SessionID: session.ID, SenderID: testUser, EventID: "$expired"}})
+	if got := waitMessage(t, r)["body"].(string); !strings.Contains(got, "no longer active") {
+		t.Fatalf("expired answer = %q", got)
 	}
 }

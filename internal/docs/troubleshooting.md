@@ -23,7 +23,7 @@
 ## Matrix Errors
 - No response in room: verify `matrix.rooms` includes the room, sender is in `trigger_users` (empty denies all), and message addresses the bot (mention, `matrix.to` pill, or real reply with `is_falling_back = false`).
 - Encrypted room blocked: AgeAge v3 runs without E2EE. Remove `m.room.encryption` rooms from `matrix.rooms`; the daemon stops reading/sending once encryption is observed.
-- Bare `y`/`a`/`n` ignored: verify sender is in `approver_users` and only one approval is pending in that room/thread/session; when multiple approvals exist, reply directly to the target card or quote `#<ID>`.
+- React to the card with ✅ to allow once or ❌ to deny. For text decisions, reply directly to the card or include its `#ID`. Bare `y`/`a`/`n` follow ordinary chat routing.
 - Stale config after edit: run `!reload` (admin only) and inspect the returned `file:line` on validation failure.
 
 ## Cron Errors

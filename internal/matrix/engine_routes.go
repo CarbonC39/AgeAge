@@ -1,7 +1,6 @@
 package matrix
 
 import (
-	"ageage/internal/config"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"ageage/internal/config"
 	"ageage/internal/store"
 
 	xhtml "golang.org/x/net/html"
@@ -44,8 +44,7 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 	if e.runtime != nil && len(messages) != 0 {
 		skills, workflows = e.runtime.SkillAndWorkflowNames()
 	}
-	candidates := make([]liveMessage, len(messages))
-	for i, msg := range messages {
+	for _, msg := range messages {
 		if ctx.Err() != nil {
 			return
 		}
@@ -53,7 +52,8 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 			continue
 		}
 		cfg := e.configSnapshot()
-		if e.checkRoom(ctx, msg.room) != nil {
+		if err := e.checkRoom(ctx, msg.room); err != nil {
+			e.logger.Debug("Matrix route unavailable", "event_id", msg.eventID, "error", err)
 			continue
 		}
 		msg.command = ParseCommand(msg.text)
@@ -64,50 +64,51 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 		}
 		if msg.command.stop() && trigger {
 			e.stop(ctx, msg)
-			for j := range candidates[:i] {
-				if candidates[j].scope == msg.scope {
-					candidates[j] = liveMessage{}
-				}
-			}
 			continue
 		}
 
-		// Approval and question callbacks are scoped to the active session.
-		pending, tracksApprovals := e.approvals.(interface {
-			HasPendingApproval(room, thread, session string) bool
-		})
-		checkPending := trigger && !approver && tracksApprovals && msg.attachment == nil && approvalToken(msg.text)
-		if checkPending || (approver && e.approvals != nil && msg.text != "") || (trigger && e.askUser != nil) {
+		decision := e.approvals != nil && msg.attachment == nil && IsApprovalReply(msg.replyTo, msg.text)
+		if decision && !approver {
+			// Keep explicit decisions out of ask_user and normal turns.
+			_, card := e.approvals.PendingCardThread(msg.room, msg.replyTo)
+			if card || strings.Contains(msg.text, "#") {
+				e.logger.Debug("Matrix approval attempt from non-approver", "event_id", msg.eventID)
+				continue
+			}
+		}
+		approval := approver && decision
+		if approval || (trigger && !msg.reaction && e.askUser != nil) {
 			session, err := e.activeSession(ctx, msg.scope)
 			if err != nil {
-				e.logger.Warn("Matrix session lookup failed", "error", err)
+				e.logger.Warn("Matrix session lookup failed", "event_id", msg.eventID, "error", err)
+				if approval || msg.direct || isCommand(msg) || e.addressed(ctx, msg) {
+					e.replyAsync(msg, requestErrorText(err))
+				}
 				continue
 			}
 			if session.ID != "" {
-				if checkPending && pending.HasPendingApproval(msg.room, msg.thread, session.ID) {
-					continue
-				}
-				if approver && e.approvals != nil && msg.text != "" {
+				if approval {
 					handled, reply := e.approvals.ResolveReply(msg.room, msg.thread, session.ID, msg.sender, msg.replyTo, msg.text)
 					if handled {
 						e.replyAsync(msg, reply)
 						continue
 					}
 				}
-				if trigger && e.askUser != nil && e.askUser.HasPending(msg.room, msg.thread, session.ID, msg.sender) {
+				if !msg.reaction && trigger && e.askUser != nil && e.askUser.HasPending(msg.room, msg.thread, session.ID, msg.sender) {
 					msg.askSession = session.ID
-					candidates[i] = msg
+					e.collect(now, msg)
 					continue
 				}
 			}
 		}
-		if !trigger {
+		if !trigger || msg.reaction {
 			continue
 		}
 		msg.skill, msg.workflow = msg.command.extension(skills, workflows)
 		if msg.command.Name == "reload" {
-			e.dispatchGroups(now, candidates[:i])
-			clear(candidates[:i])
+			for key := range e.groups {
+				e.flushGroup(key)
+			}
 			input := TurnInput{RoomID: msg.room, ThreadID: msg.thread, SenderID: msg.sender, EventID: msg.eventID}
 			reply, err := e.command(ctx, input, msg.command)
 			e.launch(func(ctx context.Context) { e.commandReply(ctx, input, reply, err) })
@@ -124,33 +125,40 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 			e.bodyMentions(msg.scope, msg.msg.Body) {
 			msg.text = msg.msg.Body
 		}
-		candidates[i] = msg
-	}
-	e.dispatchGroups(now, candidates)
-}
-
-func (e *Engine) dispatchGroups(now time.Time, candidates []liveMessage) {
-	for _, group := range groupMessages(candidates) {
-		first := group.first
-		if first.askSession == "" && standalone(first) {
-			e.routeCommand(first)
-			continue
-		}
-		input, attachments, ready := e.coalescer.prepare(now, group)
-		if !ready || (input.Text == "" && len(attachments) == 0 && !isCommand(first)) {
-			continue
-		}
-		job := turnJob{input: input, attachments: attachments, command: first.command}
-		if first.askSession != "" {
-			e.startAnswer(first.scope, job)
-		} else {
-			e.enqueue(first.scope, job, false)
-		}
+		e.collect(now, msg)
 	}
 }
 
-func approvalToken(text string) bool {
+func (e *Engine) flushGroup(key groupKey) {
+	group := e.groups[key]
+	if group == nil {
+		return
+	}
+	group.timer.Stop()
+	delete(e.groups, key)
+	first := group.first
+	input, attachments, ready := e.coalescer.prepare(time.Now(), *group)
+	if !ready {
+		return
+	}
+	if input.Text == "" && len(attachments) == 0 && !isCommand(first) {
+		e.logger.Debug("Empty Matrix input ignored", "event_id", first.eventID)
+		return
+	}
+	job := turnJob{input: input, attachments: attachments, command: first.command}
+	if first.askSession != "" {
+		e.startAnswer(first.scope, job)
+	} else {
+		e.enqueue(first.scope, job, false)
+	}
+}
+
+// IsApprovalReply requires a reply target or an explicit request ID.
+func IsApprovalReply(replyTo, text string) bool {
 	fields := strings.Fields(strings.ToLower(text))
+	if len(fields) == 1 && replyTo == "" {
+		return false
+	}
 	if len(fields) == 2 {
 		if strings.HasPrefix(fields[0], "#") && len(fields[0]) > 1 {
 			fields = fields[1:]
@@ -190,6 +198,9 @@ func (e *Engine) addressed(ctx context.Context, msg liveMessage) bool {
 	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	target, err := e.transport.GetEvent(lookup, id.RoomID(msg.room), id.EventID(msg.replyTo))
+	if err != nil {
+		e.logger.Warn("Matrix reply fetch failed", "event_id", msg.eventID, "error", err)
+	}
 	return err == nil && target != nil && string(target.Sender) == e.bot && target.Unsigned.RedactedBecause == nil
 }
 
@@ -274,6 +285,13 @@ func (e *Engine) activeSession(ctx context.Context, key scope) (store.Session, e
 }
 
 func (e *Engine) stop(ctx context.Context, msg liveMessage) {
+	buffered := false
+	for key, group := range e.groups {
+		if key.scope == msg.scope {
+			buffered = buffered || group.first.wake || group.first.askSession != ""
+			e.discardGroup(key, "stop")
+		}
+	}
 	e.mu.Lock()
 	slot := e.slots[msg.scope]
 	var sessionID string
@@ -289,12 +307,16 @@ func (e *Engine) stop(ctx context.Context, msg liveMessage) {
 	if sessionID == "" {
 		session, err := e.activeSession(ctx, msg.scope)
 		if err != nil {
-			e.logger.Warn("Matrix stop session lookup failed", "error", err)
+			e.logger.Warn("Matrix stop session lookup failed", "event_id", msg.eventID, "error", err)
+			if slot == nil && !buffered {
+				e.replyAsync(msg, requestErrorText(err))
+				return
+			}
 		}
 		sessionID = session.ID
 	}
 	stopped := sessionID != "" && e.runtime != nil && e.runtime.StopSession(sessionID)
-	if stopped || slot != nil {
+	if stopped || slot != nil || buffered {
 		e.replyAsync(msg, "Cancellation requested.")
 	} else {
 		e.replyAsync(msg, "No active run to stop.")
@@ -303,12 +325,14 @@ func (e *Engine) stop(ctx context.Context, msg liveMessage) {
 
 func (e *Engine) launch(work func(context.Context)) {
 	ctx, finish, err := e.begin(e.ctx)
-	if err == nil {
-		go func() {
-			defer finish()
-			work(ctx)
-		}()
+	if err != nil {
+		e.logger.Debug("Matrix route task skipped", "error", err)
+		return
 	}
+	go func() {
+		defer finish()
+		work(ctx)
+	}()
 }
 
 func (e *Engine) replyAsync(msg liveMessage, text string) {
@@ -344,11 +368,13 @@ func (e *Engine) enqueue(key scope, job turnJob, exclusive bool) {
 	e.mu.Lock()
 	if e.closed || e.ctx.Err() != nil || !e.roomReadyLocked(key.room) {
 		e.mu.Unlock()
+		e.logger.Debug("Matrix work skipped during shutdown or room change", "event_id", job.input.EventID)
 		return
 	}
 	if slot := e.slots[key]; slot != nil {
 		full := len(slot.queue) >= 16
-		busy := exclusive || slot.ctx.Err() != nil || full
+		// A canceled worker owns cleanup. Its queue now contains only post-stop work.
+		busy := full || (exclusive && (slot.ctx.Err() == nil || len(slot.queue) > 0))
 		if !busy {
 			slot.queue = append(slot.queue, job)
 		}
@@ -374,13 +400,17 @@ func (e *Engine) enqueue(key scope, job turnJob, exclusive bool) {
 
 func (e *Engine) runQueue(key scope, slot *runSlot) {
 	defer e.workers.Done()
-	defer slot.cancel()
+	defer func() { slot.cancel() }()
 	for {
 		e.mu.Lock()
-		if len(slot.queue) == 0 || slot.ctx.Err() != nil {
+		if len(slot.queue) == 0 || e.ctx.Err() != nil {
 			delete(e.slots, key)
 			e.mu.Unlock()
 			return
+		}
+		if slot.ctx.Err() != nil {
+			// Renew only after the old turn and its cleanup have returned.
+			slot.ctx, slot.cancel = context.WithCancel(e.ctx)
 		}
 		job := slot.queue[0]
 		slot.queue[0] = turnJob{}
@@ -389,10 +419,16 @@ func (e *Engine) runQueue(key scope, slot *runSlot) {
 		e.mu.Unlock()
 		cfg := e.configSnapshot()
 		if !canTrigger(cfg, job.input.SenderID, job.command) || e.checkRoom(slot.ctx, key.room) != nil {
+			e.logger.Debug("Matrix queued work no longer authorized or active", "event_id", job.input.EventID)
 			continue
 		}
 		entry, found, err := e.db.GetRoomEvent(slot.ctx, key.room, job.input.EventID)
-		if err != nil || (found && entry.Redacted) {
+		if err != nil {
+			e.commandReply(slot.ctx, job.input, FormattedMessage{}, err)
+			continue
+		}
+		if found && entry.Redacted {
+			e.logger.Debug("Matrix queued event redacted", "event_id", job.input.EventID)
 			continue
 		}
 		if job.command.builtin() && job.command.Name != "retry" {
@@ -408,6 +444,7 @@ func (e *Engine) startAnswer(key scope, job turnJob) {
 	e.mu.Lock()
 	if e.closed || e.ctx.Err() != nil || !e.roomReadyLocked(key.room) {
 		e.mu.Unlock()
+		e.logger.Debug("Matrix work skipped during shutdown or room change", "event_id", job.input.EventID)
 		return
 	}
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -430,12 +467,26 @@ func (e *Engine) startAnswer(key scope, job turnJob) {
 			e.mu.Unlock()
 		}()
 		input := job.input
-		if !slices.Contains(e.configSnapshot().TriggerUsers, input.SenderID) ||
-			!e.askUser.HasPending(input.RoomID, input.ThreadID, input.SessionID, input.SenderID) {
+		if !slices.Contains(e.configSnapshot().TriggerUsers, input.SenderID) || e.checkRoom(ctx, key.room) != nil {
+			e.logger.Debug("Matrix answer no longer authorized or active", "event_id", input.EventID)
+			return
+		}
+		stale := func() {
+			if ctx.Err() == nil {
+				e.reply(ctx, input, "answer", FormattedMessage{Body: "This question is no longer active. Please resend your message."})
+			}
+		}
+		if !e.askUser.HasPending(input.RoomID, input.ThreadID, input.SessionID, input.SenderID) {
+			stale()
 			return
 		}
 		session, err := e.activeSession(ctx, key)
-		if err != nil || session.ID != input.SessionID {
+		if err != nil {
+			e.commandReply(ctx, input, FormattedMessage{}, err)
+			return
+		}
+		if session.ID != input.SessionID {
+			stale()
 			return
 		}
 		release, err := e.stageInput(ctx, &input, session, job.attachments)
@@ -446,7 +497,9 @@ func (e *Engine) startAnswer(key scope, job turnJob) {
 		}
 		if ctx.Err() == nil {
 			handled, reply := e.askUser.DeliverAnswer(ctx, input.RoomID, input.ThreadID, input.SessionID, input.SenderID, input)
-			if handled && reply != "" {
+			if !handled {
+				stale()
+			} else if reply != "" {
 				e.reply(ctx, input, "answer", FormattedMessage{Body: reply})
 			}
 		}
@@ -464,6 +517,7 @@ func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (For
 	key := scope{input.RoomID, input.ThreadID}
 	cfg := e.configSnapshot()
 	if !canTrigger(cfg, input.SenderID, cmd) || e.checkRoom(ctx, input.RoomID) != nil {
+		e.logger.Debug("Matrix command no longer authorized or active", "event_id", input.EventID)
 		return FormattedMessage{}, nil
 	}
 	body := func(text string) (FormattedMessage, error) { return FormattedMessage{Body: text}, nil }

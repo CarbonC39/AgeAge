@@ -309,6 +309,17 @@ func (m *ApprovalManager) IsApprover(user string) bool {
 	return m.users[user]
 }
 
+// PendingCardThread resolves the thread omitted from Matrix annotations.
+func (m *ApprovalManager) PendingCardThread(room, eventID string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.pending[m.events[eventID]]
+	if p == nil || p.answer != "" || p.request.RoomID != room {
+		return "", false
+	}
+	return p.request.ThreadID, true
+}
+
 func (m *ApprovalManager) HasPending(room, thread, session string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

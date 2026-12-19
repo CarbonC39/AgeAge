@@ -56,6 +56,8 @@ func FormatApprovalCard(req ApprovalCardData) FormattedMessage {
 		fmt.Fprintf(&rich, "Overwrite size: %d bytes<br/>", req.OverwriteBytes)
 	}
 
+	plain.WriteString("React to this card with ✅ (allow once) or ❌ (deny).\n")
+	rich.WriteString("React to this card with ✅ (allow once) or ❌ (deny).<br/>")
 	if req.AllowAlways {
 		plain.WriteString("Reply to this card or include its #ID: y (allow once) | a (allow scope for session) | n (deny)")
 		rich.WriteString("Reply to this card or include its #ID: <code>y</code> allow once · <code>a</code> allow scope for session · <code>n</code> deny")

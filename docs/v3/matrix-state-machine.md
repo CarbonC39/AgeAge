@@ -77,7 +77,7 @@ Users are classified into explicit, non-overlapping policy checks derived from c
 | Role | Config Field | Default | Capabilities |
 | --- | --- | --- | --- |
 | Admin | `admin_users` | required | `!reload`, all `!` commands, trigger runs, implicit default for `approver_users` |
-| Approver | `approver_users` | `admin_users` | Reply `y` / `a` / `n` to pending approval cards (decoupled from `trigger_users`) |
+| Approver | `approver_users` | `admin_users` | React or reply to pending approval cards (decoupled from `trigger_users`) |
 | Trigger | `trigger_users` | `[]` (deny all!) | Address bot, submit prompts, send attachments, run `!` commands except `!reload`, answer `ask_user` in own scope |
 | Observe | `observe_users` | `[]` (disabled) | Events recorded in `room_log` for passive context only; edits/redactions mirrored; **never** download attachments, **never** enter command/approval/trigger pipeline |
 | Unauthorized | (none) | — | Ignored silently (no reply, no download, optional debug log) |
@@ -92,11 +92,10 @@ Key invariants:
 
 ## 4. Event Coalescing Rules
 
-No "text-first timer" is used: **pure text triggers with zero artificial delay**.
-
-### Rule A: Same `/sync` Batch Coalescing
-- Multiple live events with the same reply target from the same `(room_id, thread_id, sender_id)` arriving in the same `/sync` batch are merged in `ingest_seq` order into one logical turn.
-- Attachments in that batch are staged as metadata references (`attachment:att-...`) and associated with the text event.
+### Rule A — 500 ms merge window
+- The first eligible message starts a fixed 500 ms window. Consecutive messages from the same sender, room and thread with the same reply target can join across `/sync` responses. Delivery follows ingest order.
+- When both server timestamps are present, the incoming event must also fall within 500 ms of the first event. This separates older messages delivered together after reconnecting.
+- Standalone commands bypass the window. Two commands never share a turn. A stop discards buffered turns and answers for that scope.
 
 ### Rule B: Group Attachment Pre-Arrival Buffer (`15s`)
 - In group rooms, an attachment event (`m.image`, `m.file`, `m.audio`, `m.video`) without a trigger mention/caption does **not** download media immediately.
@@ -132,7 +131,7 @@ An approval object is bound to all 8 fields:
 1. **Sender check**: If the request designates an approver, only that user may answer. `sender_id` MUST be in current `approver_users` (checked live, not from ingest cache).
 2. **Scope check**: `room_id` and `thread_id` must match the approval card.
 3. **Explicit reply**: If the user uses `m.in_reply_to` targeting the approval card's `event_id` (or includes `#<request_id>`), match that specific request.
-4. **Bare reply**: A decision requires a reply to the card or its explicit `#ID`. Standalone letters never grant permission.
+4. **Bare reply**: Standalone letters follow ordinary chat routing. Text decisions require a card reply or explicit `#ID`. A ✅ or ❌ annotation on a pending card allows once or denies. The card supplies the annotation’s thread. Session grants require an explicit text decision.
 5. **Atomic single-use consumption**: Transition `pending -> resolved` once via compare-and-swap. Duplicate replies are rejected/ignored.
 6. **Pre-execution re-check**: Before executing the approved tool call, re-evaluate current `policy_version`, `args_hash`, and permission boundaries. If policy changed or `args_hash` differs, revoke the approval and fail closed.
 7. **Session grant (`a`)**:
@@ -163,10 +162,11 @@ Each active session owns a lightweight run slot with states:
 | `idle` | Trigger message / `!<skill>` / `!<workflow>` | Start new Run (`idle -> running`) |
 | `running` | Normal trigger message | Queue or inject as steering input via `RunHandle` depending on mode; never spawn a second concurrent run in the same session |
 | `running` / `waiting_*` | `!stop` or `!session abort` | Transition to `cancelling`, revoke approvals/ask, cancel `ctx`, wait boundedly, return to `idle` |
+| `cancelling` | New trigger or first exclusive command | Queue until cleanup completes, then resume serial execution with a fresh context |
 | `running` / `waiting_*` | `!clear` | Refused while busy (or user must `!stop` first) to prevent racing session state; when `idle`, clears `messages`, removes `message_files` links (marks unreferenced `tool_output` & `upload` as `deleting`), clears `opened_packs_json`, and advances `cleared_after_ingest_seq` to current max `room_log.ingest_seq` |
 | `idle` | `!clear` | Advance `cleared_after_ingest_seq`; `chat_history` queries clamp results to `ingest_seq > cleared_after_ingest_seq` so cleared history is never re-injected |
 | `waiting_approval` | Matching `y` / `a` / `n` from approver | Resolve approval atomically, re-verify policy, resume `running` |
-| `waiting_approval` | Non-approver `y` / `n` | Ignored (logged as unauthorized approval attempt) |
+| `waiting_approval` | Non-approver reaction | Leaves approval pending |
 | `waiting_ask` | Authorized reply in same scope | Route to `ask_user` coalescing queue, resume `running` |
 | `running` | `!session switch` / `!session new` | Prompt to `!stop` first (or cancel current run cleanly and revoke approvals before switching) |
 | Any | `!reload` (from `admin_users`) | Serialized reload; revokes invalidated approvals while keeping unaffected runs draining |
@@ -186,7 +186,7 @@ Each active session owns a lightweight run slot with states:
 | 6 | Observe edit & redaction | `observe_users=["@obs:x"]` | `@obs:x` edits then redacts message | `room_log` updated then scrubbed (`redacted=1`, body cleared) |
 | 7 | E2EE room admission | Room unencrypted | `m.room.encryption` state event | Active run aborted; room marked blocked; future messages dropped with warning |
 | 8 | Thread fallback exclusion | Group room, bot spoke in thread | User sends thread msg with `is_falling_back=true` to bot msg, no mention | **Not** treated as bot wake-up; **0** runs started |
-| 9 | Same-batch coalescing | `idle` | Batch has image + `@bot analyze` from same sender | Single run receives text + staged attachment ref |
+| 9 | Window coalescing | `idle` | Image + `@bot analyze` arrive within 500 ms from same sender | Single run receives text + staged attachment ref |
 | 10 | 15s attachment buffer hit | `idle` | `t=0s` image (no mention); `t=8s` `@bot describe` same sender/thread | Single run attaches buffered image and downloads on demand |
 | 11 | 15s attachment buffer miss | `idle` | `t=0s` image (no mention); `t=16s` `@bot describe` | Image buffer expired; **0** downloads for old image |
 | 12 | Reply attachment lookup | `idle`, old image in `room_log` | `t=10m` user replies directly to old image with `@bot ocr` | Target attachment looked up from `room_log` and downloaded on demand |

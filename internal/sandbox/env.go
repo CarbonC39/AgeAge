@@ -16,6 +16,14 @@ var defaultEnv = []string{
 // SafeEnv inherits named defaults and explicit passthrough variables. The
 // credential and execution-control filter also applies to explicit overrides.
 func SafeEnv(extra map[string]string, passthrough []string) []string {
+	return safeEnv(extra, passthrough, safeName)
+}
+
+func SafeEnvWithExplicit(extra map[string]string, passthrough []string) []string {
+	return safeEnv(extra, passthrough, validEnvName)
+}
+
+func safeEnv(extra map[string]string, passthrough []string, allowExtra func(string) bool) []string {
 	values := make(map[string]string)
 	for _, names := range [][]string{defaultEnv, passthrough} {
 		for _, name := range names {
@@ -27,7 +35,7 @@ func SafeEnv(extra map[string]string, passthrough []string) []string {
 		}
 	}
 	for name, value := range extra {
-		if safeName(name) && !strings.ContainsRune(value, 0) {
+		if allowExtra(name) && !strings.ContainsRune(value, 0) {
 			values[name] = value
 		}
 	}
@@ -39,7 +47,7 @@ func SafeEnv(extra map[string]string, passthrough []string) []string {
 	return result
 }
 
-func safeName(name string) bool {
+func validEnvName(name string) bool {
 	if name == "" {
 		return false
 	}
@@ -50,10 +58,18 @@ func safeName(name string) bool {
 	}
 	upper := strings.ToUpper(name)
 	switch upper {
-	case "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "BASH_ENV", "ENV", "GCONV_PATH", "LOCPATH":
+	case "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "BASH_ENV", "ENV", "GCONV_PATH", "LOCPATH", "IFS", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "GIT_SSH_COMMAND":
 		return false
 	}
-	for _, prefix := range []string{"AGEAGE_", "MATRIX_", "OPENAI_", "LD_", "DYLD_"} {
+	return !strings.HasPrefix(upper, "LD_") && !strings.HasPrefix(upper, "DYLD_")
+}
+
+func safeName(name string) bool {
+	if !validEnvName(name) {
+		return false
+	}
+	upper := strings.ToUpper(name)
+	for _, prefix := range []string{"AGEAGE_", "MATRIX_", "OPENAI_"} {
 		if strings.HasPrefix(upper, prefix) {
 			return false
 		}

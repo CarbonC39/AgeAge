@@ -93,12 +93,15 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 			return nil, fmt.Errorf("resolve sandbox home directory: %w", err)
 		}
 	}
-	home = filepath.Clean(home)
+	home, err := canonicalMount(home)
+	if err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(home) || home == "/" || home == "/tmp" || within(home, "/tmp") ||
 		within("/proc", home) || within("/dev", home) {
 		return nil, errors.New("sandbox home must be an absolute directory separate from system mounts")
 	}
-	args := []string{"--unshare-pid", "--die-with-parent", "--clearenv", "--proc", "/proc", "--dev", "/dev"}
+	args := []string{"--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent", "--clearenv", "--proc", "/proc", "--dev", "/dev"}
 	if spec.DenyNet || cfg.Network == "deny" {
 		args = append(args, "--unshare-net")
 	}
@@ -106,7 +109,7 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 
 	systemPaths := []string{
 		"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ssl", "/etc/ca-certificates",
-		"/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/nix/store",
+		"/etc/ld.so.cache", "/etc/alternatives", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/nix/store",
 		"/run/current-system/sw", "/etc/static", filepath.Join(home, ".nix-profile"),
 	}
 	var systemRO []string
@@ -118,6 +121,18 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		}
 	}
 	systemRO = append(systemRO, cfg.SystemRO...)
+	// Keep standard filesystem aliases such as /bin on merged-/usr hosts.
+	aliases := make(map[string]string)
+	for i, name := range systemRO {
+		path, err := canonicalMount(name)
+		if err != nil {
+			return nil, err
+		}
+		if name != path {
+			aliases[name] = path
+		}
+		systemRO[i] = path
+	}
 	mounts := make(map[string]string)
 	for _, group := range []struct {
 		flag  string
@@ -130,14 +145,22 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		{"--bind", spec.ExtraRW},
 	} {
 		for _, name := range group.paths {
-			path := filepath.Clean(name)
+			path, err := canonicalMount(name)
+			if err != nil {
+				return nil, err
+			}
 			if !filepath.IsAbs(path) || within(path, home) || within(path, "/tmp") ||
 				overlaps(path, "/dev") || overlaps(path, "/proc") {
 				return nil, fmt.Errorf("sandbox mount %q overlaps an isolated filesystem or is relative", name)
 			}
 			if group.flag == "--bind" {
+				for alias := range aliases {
+					if overlaps(alias, path) {
+						return nil, fmt.Errorf("writable sandbox mount %q overlaps a system alias", name)
+					}
+				}
 				for _, systemPath := range systemRO {
-					if overlaps(path, filepath.Clean(systemPath)) {
+					if overlaps(path, systemPath) {
 						return nil, fmt.Errorf("writable sandbox mount %q overlaps a read-only system mount", name)
 					}
 				}
@@ -152,6 +175,20 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 	for _, path := range slices.Sorted(maps.Keys(mounts)) {
 		args = append(args, mounts[path], path, path)
 	}
+	for _, alias := range slices.Sorted(maps.Keys(aliases)) {
+		args = append(args, "--ro-bind", aliases[alias], alias)
+	}
+	for _, path := range slices.Sorted(maps.Keys(mounts)) {
+		if mounts[path] != "--bind" {
+			continue
+		}
+		git := filepath.Join(path, ".git")
+		if info, err := os.Lstat(git); err == nil && info.IsDir() {
+			args = append(args, "--tmpfs", git, "--remount-ro", git)
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
 
 	extra := maps.Clone(spec.Env)
 	if extra == nil {
@@ -164,7 +201,7 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		name, value, _ := strings.Cut(entry, "=")
 		if name == "PATH" {
 			pathSet = true
-			value += ":" + systemPath(home)
+			value = systemPath(home) + ":" + value
 		}
 		args = append(args, "--setenv", name, value)
 	}
@@ -178,12 +215,28 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 	if !filepath.IsAbs(workDir) {
 		return nil, errors.New("sandbox working directory must be absolute")
 	}
+	workDir, err = canonicalMount(workDir)
+	if err != nil {
+		return nil, err
+	}
 	args = append(args, "--chdir", workDir, "--")
 	return append(args, spec.Args...), nil
 }
 
+func canonicalMount(path string) (string, error) {
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("sandbox path %q must be absolute", path)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	return resolved, err
+}
+
 func systemPath(home string) string {
-	return filepath.Join(home, ".nix-profile", "bin") + ":/run/current-system/sw/bin:/usr/bin:/bin"
+	return "/usr/bin:/bin:/run/current-system/sw/bin:" + filepath.Join(home, ".nix-profile", "bin")
 }
 
 func within(root, path string) bool {
@@ -230,7 +283,20 @@ func RunCaptured(ctx context.Context, cmd *exec.Cmd, maxBytes int) (stdout, stde
 	cmd.Stdout, cmd.Stderr = capture.writer(&capture.stdout), capture.writer(&capture.stderr)
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 3 * time.Second
-	cancelGroup := groupCancellation(cmd)
+	var processMu sync.Mutex
+	exited, groupSafe := false, true
+	kill := groupCancellation(cmd)
+	cancelGroup := func() error {
+		processMu.Lock()
+		defer processMu.Unlock()
+		if exited {
+			return os.ErrProcessDone
+		}
+		if !groupSafe {
+			return cmd.Process.Kill()
+		}
+		return kill()
+	}
 	if cmd.Cancel != nil {
 		cmd.Cancel = cancelGroup
 	}
@@ -242,13 +308,23 @@ func RunCaptured(ctx context.Context, cmd *exec.Cmd, maxBytes int) (stdout, stde
 		defer close(stopped)
 		_ = cancelGroup()
 	})
+	// On Linux, observe the exit while the PID remains reserved for Wait.
+	observedExit := waitBeforeReap(cmd)
+	processMu.Lock()
+	exited, groupSafe = observedExit, false
+	processMu.Unlock()
 	err = cmd.Wait()
+	processMu.Lock()
+	exited = true
+	processMu.Unlock()
 	if !stop() {
 		<-stopped
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
 	return capture.stdout.Bytes(), capture.stderr.Bytes(), capture.truncated, err
 }
 

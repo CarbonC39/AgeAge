@@ -53,7 +53,7 @@ func TestBubblewrapMountOrderAndNetwork(t *testing.T) {
 			if tmp < 0 || tmp >= homeIndex || rw <= homeIndex || ro <= homeIndex {
 				t.Fatalf("sandbox mount order: %v", cmd.Args)
 			}
-			for _, flag := range []string{"--unshare-pid", "--die-with-parent", "--clearenv"} {
+			for _, flag := range []string{"--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent", "--clearenv"} {
 				if !slices.Contains(cmd.Args, flag) {
 					t.Errorf("%s missing from command", flag)
 				}
@@ -209,6 +209,13 @@ func TestLiveBubblewrap(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(home, "unmounted"), []byte("hidden"), 0600); err != nil {
 				t.Fatal(err)
 			}
+			git := filepath.Join(notes, ".git")
+			if err := os.Mkdir(git, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(git, "config"), []byte("hidden"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			cfg := Config{Backend: "bwrap", HomeDir: home, Network: network, RW: []string{notes}}
 			err := Probe(ctx, cfg)
 			if err != nil && strings.Contains(err.Error(), "check unprivileged user namespaces") {
@@ -218,7 +225,7 @@ func TestLiveBubblewrap(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd, err := BuildCommand(ctx, cfg, RunSpec{
-				Args: []string{"sh", "-c", `test ! -e "$HOME/unmounted" && printf mounted > "$HOME/notes/check"`},
+				Args: []string{"sh", "-c", `test ! -e "$HOME/unmounted" && test ! -e "$HOME/notes/.git/config" && printf mounted > "$HOME/notes/check"`},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -230,5 +237,49 @@ func TestLiveBubblewrap(t *testing.T) {
 				t.Fatalf("mounted file = %q, %v", data, err)
 			}
 		})
+	}
+}
+
+func TestExplicitEnvAllowsOnlyConfiguredSecrets(t *testing.T) {
+	t.Setenv("HOST_TOKEN", "host")
+	env := SafeEnvWithExplicit(map[string]string{
+		"OPENAI_API_KEY": "configured", "MCP_TOKEN": "configured", "BASH_ENV": "bad",
+		"LD_PRELOAD": "bad", "NODE_OPTIONS": "bad", "PYTHONPATH": "bad", "IFS": "bad",
+		"1INVALID": "bad", "NUL_VALUE": "x\x00y",
+	}, []string{"HOST_TOKEN"})
+	for _, item := range []string{"OPENAI_API_KEY=configured", "MCP_TOKEN=configured"} {
+		if !slices.Contains(env, item) {
+			t.Fatalf("missing %s", item)
+		}
+	}
+	for _, item := range env {
+		if strings.Contains(item, "=bad") || strings.HasPrefix(item, "HOST_TOKEN=") || strings.ContainsRune(item, 0) {
+			t.Fatalf("unsafe entry %q", item)
+		}
+	}
+}
+
+func TestBubblewrapCanonicalMountAndGitMask(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "work")
+	git := filepath.Join(root, ".git")
+	if err := os.MkdirAll(git, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(home, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	args, err := bubblewrapArgs(Config{HomeDir: home, RW: []string{alias}}, RunSpec{Args: []string{"sh"}, WorkDir: alias, Env: map[string]string{"PATH": alias}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := argumentIndex(args, "--bind", root, root)
+	mask := argumentIndex(args, "--tmpfs", git, "--remount-ro", git)
+	if mount < 0 || mask <= mount || argumentIndex(args, "--chdir", root) < 0 {
+		t.Fatalf("unexpected mounts: %v", args)
+	}
+	if argumentIndex(args, "--setenv", "PATH", systemPath(home)+":"+alias) < 0 {
+		t.Fatalf("system PATH does not take precedence: %v", args)
 	}
 }

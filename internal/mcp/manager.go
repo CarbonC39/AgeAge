@@ -1,16 +1,19 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"ageage/internal/policy"
@@ -31,27 +34,34 @@ type ServerConfig struct {
 
 type Manager struct {
 	servers map[string]*server
+	life    context.Context
+	stop    context.CancelFunc
 }
 
 type server struct {
 	config  ServerConfig
+	life    context.Context
 	gate    chan struct{}
 	session *sdk.ClientSession
 	tools   []*MCPTool
 	stderr  *stderrTail
 	health  atomic.Pointer[ServerHealth]
+	process atomic.Pointer[commandConnection]
 }
 
 // NewManager records server configuration without launching any subprocesses.
 func NewManager(configs []ServerConfig) (*Manager, error) {
 	m := &Manager{servers: make(map[string]*server, len(configs))}
+	m.life, m.stop = context.WithCancel(context.Background())
 	names := make(map[string]bool, len(configs))
 	for _, cfg := range configs {
 		if strings.TrimSpace(cfg.Name) == "" || strings.TrimSpace(cfg.Command) == "" {
+			m.stop()
 			return nil, errors.New("MCP server name and command are required")
 		}
 		name := segment(cfg.Name)
 		if names[name] {
+			m.stop()
 			return nil, fmt.Errorf("duplicate MCP server namespace %q", name)
 		}
 		names[name] = true
@@ -60,7 +70,7 @@ func NewManager(configs []ServerConfig) (*Manager, error) {
 		}
 		cfg.Args = slices.Clone(cfg.Args)
 		cfg.Env = maps.Clone(cfg.Env)
-		m.servers[cfg.Name] = &server{config: cfg, gate: make(chan struct{}, 1)}
+		m.servers[cfg.Name] = &server{config: cfg, life: m.life, gate: make(chan struct{}, 1)}
 	}
 	return m, nil
 }
@@ -97,6 +107,10 @@ func (s *server) lock(ctx context.Context) error {
 func (s *server) unlock() { <-s.gate }
 
 func (m *Manager) OpenServer(ctx context.Context, name string) ([]policy.Tool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(m.life, cancel)
+	defer stop()
 	s, ok := m.servers[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown MCP server %q", name)
@@ -105,13 +119,11 @@ func (m *Manager) OpenServer(ctx context.Context, name string) ([]policy.Tool, e
 		return nil, err
 	}
 	defer s.unlock()
-	if s.session == nil {
-		s.health.Store(&ServerHealth{name, "connecting", ""})
-		if err := s.open(ctx); err != nil {
-			s.health.Store(&ServerHealth{name, "error", err.Error()})
-			return nil, err
-		}
-		s.health.Store(&ServerHealth{name, "connected", ""})
+	if err := m.life.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.ensureOpen(ctx); err != nil {
+		return nil, err
 	}
 	tools := make([]policy.Tool, len(s.tools))
 	for i, tool := range s.tools {
@@ -120,13 +132,29 @@ func (m *Manager) OpenServer(ctx context.Context, name string) ([]policy.Tool, e
 	return tools, nil
 }
 
+// ensureOpen is called with the server gate held.
+func (s *server) ensureOpen(ctx context.Context) error {
+	if s.session != nil {
+		return nil
+	}
+	name := s.config.Name
+	s.health.Store(&ServerHealth{name, "connecting", ""})
+	if err := s.open(ctx); err != nil {
+		s.health.Store(&ServerHealth{name, "error", err.Error()})
+		return err
+	}
+	s.health.Store(&ServerHealth{name, "connected", ""})
+	return nil
+}
+
 func (s *server) open(ctx context.Context) error {
 	s.stderr = &stderrTail{}
 	cmd := exec.Command(s.config.Command, s.config.Args...)
-	cmd.Env = sandbox.SafeEnv(s.config.Env, nil)
+	cmd.Env = sandbox.SafeEnvWithExplicit(s.config.Env, nil)
 	cmd.Stderr = s.stderr
 	cmd.WaitDelay = 500 * time.Millisecond
-	transport := &sdk.CommandTransport{Command: cmd, TerminateDuration: 500 * time.Millisecond}
+	configureProcessGroup(cmd)
+	transport := commandTransport{CommandTransport: sdk.CommandTransport{Command: cmd, TerminateDuration: 500 * time.Millisecond}, active: &s.process}
 	client := sdk.NewClient(&sdk.Implementation{Name: "AgeAge", Version: "3"}, nil)
 	connectCtx, cancel := context.WithTimeout(ctx, s.config.Timeout)
 	session, err := connectClient(connectCtx, client, transport)
@@ -142,6 +170,12 @@ func (s *server) open(ctx context.Context) error {
 		return s.diagnostic("list tools", err)
 	}
 	s.session, s.tools = session, tools
+	go func() {
+		err := session.Wait()
+		ctx, cancel := context.WithTimeout(s.life, 5*time.Second)
+		defer cancel()
+		s.disconnect(ctx, session, err)
+	}()
 	return nil
 }
 
@@ -173,13 +207,16 @@ func (s *server) list(ctx context.Context, session *sdk.ClientSession) ([]*MCPTo
 	var tools []*MCPTool
 	seen, cursors := make(map[string]bool), make(map[string]bool)
 	params := &sdk.ListToolsParams{}
-	for {
+	for pageNumber := 0; pageNumber < 50; pageNumber++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		page, err := session.ListTools(ctx, params)
 		if err != nil {
 			return nil, err
+		}
+		if len(page.Tools) > 500-len(tools) {
+			return nil, errors.New("server exceeded the 500-tool discovery limit")
 		}
 		for _, definition := range page.Tools {
 			if definition == nil || strings.TrimSpace(definition.Name) == "" {
@@ -205,7 +242,7 @@ func (s *server) list(ctx context.Context, session *sdk.ClientSession) ([]*MCPTo
 					meta.Risk = policy.Medium
 				}
 			}
-			tools = append(tools, &MCPTool{server: s, session: session, stderr: s.stderr, original: definition.Name, description: definition.Description, schema: schema, meta: meta})
+			tools = append(tools, &MCPTool{server: s, original: definition.Name, description: definition.Description, schema: schema, meta: meta})
 		}
 		if page.NextCursor == "" {
 			return tools, nil
@@ -216,6 +253,7 @@ func (s *server) list(ctx context.Context, session *sdk.ClientSession) ([]*MCPTo
 		cursors[page.NextCursor] = true
 		params.Cursor = page.NextCursor
 	}
+	return nil, errors.New("server exceeded the 50-page discovery limit")
 }
 
 func (s *server) diagnostic(operation string, err error) error {
@@ -229,26 +267,60 @@ func diagnostic(serverName, operation string, err error, stderr *stderrTail) err
 	return fmt.Errorf("MCP server %q %s: %w", serverName, operation, err)
 }
 
+func (s *server) disconnect(ctx context.Context, session *sdk.ClientSession, err error) {
+	if s.lock(ctx) != nil {
+		return
+	}
+	defer s.unlock()
+	if s.session == session {
+		s.session, s.tools = nil, nil
+		message := ""
+		if err != nil {
+			message = err.Error()
+		}
+		s.health.Store(&ServerHealth{s.config.Name, "disconnected", message})
+		go func() { _ = session.Close() }()
+	}
+}
+
 func (m *Manager) Close(name string) error {
 	s, ok := m.servers[name]
 	if !ok {
 		return fmt.Errorf("unknown MCP server %q", name)
 	}
-	_ = s.lock(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.lock(ctx); err != nil {
+		if process := s.process.Load(); process != nil {
+			process.kill()
+		}
+		return err
+	}
 	defer s.unlock()
 	if s.session == nil {
 		return nil
 	}
-	err := s.session.Close()
+	session, stderr := s.session, s.stderr
 	s.session, s.tools = nil, nil
 	s.health.Store(nil)
-	if err != nil {
-		return s.diagnostic("close", err)
+	done := make(chan error, 1)
+	go func() { done <- session.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return diagnostic(name, "close", err, stderr)
+		}
+	case <-ctx.Done():
+		if process := s.process.Load(); process != nil {
+			process.kill()
+		}
+		return ctx.Err()
 	}
 	return nil
 }
 
 func (m *Manager) CloseAll() error {
+	m.stop()
 	errs := make(chan error, len(m.servers))
 	for name := range m.servers {
 		go func() { errs <- m.Close(name) }()
@@ -294,8 +366,6 @@ func (b *stderrTail) String() string {
 
 type MCPTool struct {
 	server                *server
-	session               *sdk.ClientSession
-	stderr                *stderrTail
 	original, description string
 	schema                json.RawMessage
 	meta                  policy.ToolMeta
@@ -319,13 +389,36 @@ func (t *MCPTool) Execute(ctx context.Context, args json.RawMessage) (policy.Too
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.meta.Timeout)
 	defer cancel()
-	response, err := t.session.CallTool(ctx, &sdk.CallToolParams{Name: t.original, Arguments: args})
+	s := t.server
+	stop := context.AfterFunc(s.life, cancel)
+	defer stop()
+	if err := s.life.Err(); err != nil {
+		return policy.ToolResult{}, err
+	}
+	if err := s.lock(ctx); err != nil {
+		return policy.ToolResult{}, err
+	}
+	err := s.ensureOpen(ctx)
+	session, stderr := s.session, s.stderr
+	s.unlock()
+	if err != nil {
+		return policy.ToolResult{}, err
+	}
+	response, err := session.CallTool(ctx, &sdk.CallToolParams{Name: t.original, Arguments: args})
 	if err != nil {
 		category := policy.Internal
+		lower := strings.ToLower(err.Error())
+		disconnected := errors.Is(err, sdk.ErrConnectionClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.EPIPE) ||
+			strings.Contains(lower, "connection closed") || strings.Contains(lower, "broken pipe") || strings.Contains(lower, "client is closing")
+		if disconnected {
+			resetCtx, resetCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer resetCancel()
+			s.disconnect(resetCtx, session, err)
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			category = policy.Timeout
 		}
-		return policy.ToolResult{}, policy.ErrorEnvelope{Category: category, Message: diagnostic(t.server.config.Name, "call tool", err, t.stderr).Error()}
+		return policy.ToolResult{}, policy.ErrorEnvelope{Category: category, Message: diagnostic(t.server.config.Name, "call tool", err, stderr).Error()}
 	}
 	return convertResult(response)
 }
@@ -333,9 +426,27 @@ func (t *MCPTool) Execute(ctx context.Context, args json.RawMessage) (policy.Too
 func convertResult(response *sdk.CallToolResult) (policy.ToolResult, error) {
 	var result policy.ToolResult
 	var text []string
+	var structured []byte
+	if response.StructuredContent != nil {
+		var err error
+		structured, err = json.Marshal(response.StructuredContent)
+		if err != nil {
+			return result, err
+		}
+	}
 	for _, item := range response.Content {
 		switch item := item.(type) {
 		case *sdk.TextContent:
+			if len(structured) > 0 {
+				var value any
+				decoder := json.NewDecoder(strings.NewReader(item.Text))
+				decoder.UseNumber()
+				if json.Valid([]byte(item.Text)) && decoder.Decode(&value) == nil {
+					if encoded, err := json.Marshal(value); err == nil && bytes.Equal(encoded, structured) {
+						continue
+					}
+				}
+			}
 			text = append(text, item.Text)
 		case *sdk.ImageContent:
 			result.Parts = append(result.Parts, policy.ImagePart{Data: item.Data, MIMEType: item.MIMEType})
@@ -353,12 +464,8 @@ func convertResult(response *sdk.CallToolResult) (policy.ToolResult, error) {
 			}
 		}
 	}
-	if response.StructuredContent != nil {
-		data, err := json.Marshal(response.StructuredContent)
-		if err != nil {
-			return result, err
-		}
-		text = append(text, string(data))
+	if len(structured) > 0 {
+		text = append(text, string(structured))
 	}
 	result.Text = strings.Join(text, "\n")
 	if response.IsError {

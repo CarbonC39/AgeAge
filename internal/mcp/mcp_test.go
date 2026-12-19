@@ -24,6 +24,13 @@ func TestStdioHelper(t *testing.T) {
 	}
 	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
 	server.AddTool(&sdk.Tool{Name: "some.tool", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if crash := os.Getenv("MCP_TEST_CRASH_ONCE"); crash != "" {
+			f, err := os.OpenFile(crash, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err == nil {
+				_ = f.Close()
+				os.Exit(3)
+			}
+		}
 		return &sdk.CallToolResult{
 			IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: "example failure"}},
 		}, nil
@@ -98,5 +105,44 @@ func TestStructuredAndMediaResult(t *testing.T) {
 	})
 	if err != nil || result.Text != "embedded\n{\"count\":1}" || len(result.Parts) != 1 || len(result.Resources) != 1 {
 		t.Fatalf("unexpected result: %+v err=%v", result, err)
+	}
+}
+
+func TestStructuredResultDoesNotDuplicateJSON(t *testing.T) {
+	got, err := convertResult(&sdk.CallToolResult{
+		StructuredContent: map[string]any{"a": 1, "b": true},
+		Content:           []sdk.Content{&sdk.TextContent{Text: `{ "b": true, "a": 1 }`}, &sdk.TextContent{Text: "note"}},
+	})
+	if err != nil || got.Text != "note\n{\"a\":1,\"b\":true}" {
+		t.Fatalf("result=%+v error=%v", got, err)
+	}
+}
+
+func TestToolReconnectsAfterServerExit(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	manager, err := NewManager([]ServerConfig{{
+		Name: "crash", Command: executable, Args: []string{"-test.run=^TestStdioHelper$"},
+		Env: map[string]string{"MCP_TEST_MARKER": filepath.Join(dir, "started"), "MCP_TEST_CRASH_ONCE": filepath.Join(dir, "crashed"), "GORACE": "atexit_sleep_ms=0"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.CloseAll() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tools, err := manager.OpenServer(ctx, "crash")
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("tools=%v error=%v", tools, err)
+	}
+	if _, err := tools[0].Execute(ctx, json.RawMessage("{}")); err == nil {
+		t.Fatal("expected connection error")
+	}
+	got, err := tools[0].Execute(ctx, json.RawMessage("{}"))
+	if err == nil || !strings.Contains(got.Text, "example failure") || manager.Health()[0].State != "connected" {
+		t.Fatalf("result=%+v error=%v health=%+v", got, err, manager.Health())
 	}
 }

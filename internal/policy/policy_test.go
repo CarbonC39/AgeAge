@@ -230,7 +230,10 @@ func TestApprovalResolution(t *testing.T) {
 	}
 	reply.ReplyToEventID, reply.Body = "$unknown", "y "+first.RequestID
 	envelope(t, manager.Resolve(reply), NotFound)
-	reply.ReplyToEventID, reply.Body = "$first", "a"
+	reply.ReplyToEventID, reply.Body = "$first", "y"
+	envelope(t, manager.Resolve(reply), ApprovalDenied)
+	reply.SenderID = approver
+	reply.Body = "a"
 	envelope(t, manager.Resolve(reply), ApprovalDenied)
 	reply.ThreadID, reply.Body = "$wrong", "y"
 	envelope(t, manager.Resolve(reply), NotFound)
@@ -257,7 +260,7 @@ func TestApprovalResolution(t *testing.T) {
 	if successes.Load() != 1 {
 		t.Fatalf("successful consumers = %d", successes.Load())
 	}
-	reply.ReplyToEventID, reply.Body = "", "a"
+	reply.ReplyToEventID, reply.Body = "", "a "+second.RequestID
 	if err := manager.Resolve(reply); err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +269,19 @@ func TestApprovalResolution(t *testing.T) {
 	if err := manager.Await(t.Context(), second); err != nil || !manager.HasGrant(resolved) {
 		t.Fatalf("grant missing: %v", err)
 	}
+	for _, mutate := range []func(*ApprovalRequest){
+		func(r *ApprovalRequest) { r.RoomID = "another" },
+		func(r *ApprovalRequest) { r.ThreadID = "another" },
+		func(r *ApprovalRequest) { r.Tool = "another" },
+	} {
+		other := resolved
+		mutate(&other)
+		if manager.HasGrant(other) {
+			t.Fatal("grant crossed room, thread or tool boundary")
+		}
+	}
 	crossScope, crossApprover, crossVersion := resolved, second, resolved
+	crossApprover.ApproverID = "@other:example.org"
 	crossScope.CanonicalScope, crossVersion.PolicyVersion = "/notes/other", "v2"
 	if manager.HasGrant(crossScope) || manager.HasGrant(crossApprover) || manager.HasGrant(crossVersion) {
 		t.Fatal("grant escaped its binding")
@@ -538,10 +553,16 @@ func TestMultiApproverSessionGrantReuseAndRevocation(t *testing.T) {
 	cfg.SendApproval = func(_ context.Context, req ApprovalRequest) (string, error) {
 		sent++
 		go func() {
-			_ = manager.Resolve(ApprovalReply{
-				RoomID: req.RoomID, ThreadID: req.ThreadID, SessionID: req.SessionID,
-				SenderID: "@b:example.org", Body: "a",
-			})
+			for range 100 {
+				if manager.Resolve(ApprovalReply{
+					RoomID: req.RoomID, ThreadID: req.ThreadID, SessionID: req.SessionID,
+					SenderID: "@b:example.org", Body: "a " + req.RequestID,
+				}) == nil {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Error("could not resolve approval")
 		}()
 		return "$card" + string(rune('0'+sent)), nil
 	}
@@ -569,7 +590,7 @@ func TestMultiApproverSessionGrantReuseAndRevocation(t *testing.T) {
 	// Revoking @b must immediately invalidate @b's grant.
 	manager.SetApproverUsers([]string{"@a:example.org"})
 	if manager.HasGrant(ApprovalRequest{
-		SessionID: req.SessionID, PolicyVersion: cfg.PolicyVersion,
+		RoomID: req.RoomID, ThreadID: req.ThreadID, Tool: req.Tool, SessionID: req.SessionID, PolicyVersion: cfg.PolicyVersion,
 		ActionKey: "file_write/write", CanonicalScope: cfg.RW[0], AllowAlways: true,
 	}) {
 		t.Fatal("revoked approver's grant should no longer match")
@@ -646,7 +667,7 @@ func TestRemotePathArgumentsAreOpaque(t *testing.T) {
 func TestStalePolicyCannotRegisterApproval(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Approvals = NewApprovalManager([]string{approver})
-	nextID := cfg.Approvals.nextID
+
 	current := true
 	cfg.IsCurrent = func() bool { return current }
 	cfg.SendApproval = func(context.Context, ApprovalRequest) (string, error) {
@@ -659,13 +680,14 @@ func TestStalePolicyCannotRegisterApproval(t *testing.T) {
 	}})
 	_, err := d.Dispatch(t.Context(), dispatchRequest("test", "{}"))
 	envelope(t, err, ApprovalDenied)
-	if cfg.Approvals.nextID != nextID {
+	if cfg.Approvals.PendingCount() != 0 {
 		t.Fatal("registered a stale approval")
 	}
 }
 
 func TestPolicyProtectsJournalAndInstanceLockCaseInsensitively(t *testing.T) {
 	cfg := testConfig(t)
+	cfg.ProtectedPaths = []string{filepath.Join(cfg.WorkDir, "ageage.db-journal"), filepath.Join(cfg.WorkDir, "instance.lock")}
 	d := dispatcher(t, cfg, testTool{name: "file_read", meta: ToolMeta{ReadOnly: true}})
 	for _, path := range []string{"AgeAge.DB-JOURNAL", "Instance.Lock"} {
 		_, err := d.Dispatch(t.Context(), dispatchRequest("file_read", fmt.Sprintf(`{"path":%q}`, path)))

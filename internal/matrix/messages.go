@@ -57,11 +57,11 @@ func FormatApprovalCard(req ApprovalCardData) FormattedMessage {
 	}
 
 	if req.AllowAlways {
-		plain.WriteString("Reply: y (allow once) | a (allow scope for session) | n (deny)")
-		rich.WriteString("Reply: <code>y</code> allow once · <code>a</code> allow scope for session · <code>n</code> deny")
+		plain.WriteString("Reply to this card or include its #ID: y (allow once) | a (allow scope for session) | n (deny)")
+		rich.WriteString("Reply to this card or include its #ID: <code>y</code> allow once · <code>a</code> allow scope for session · <code>n</code> deny")
 	} else {
-		plain.WriteString("Reply: y (allow once) | n (deny)")
-		rich.WriteString("Reply: <code>y</code> allow once · <code>n</code> deny")
+		plain.WriteString("Reply to this card or include its #ID: y (allow once) | n (deny)")
+		rich.WriteString("Reply to this card or include its #ID: <code>y</code> allow once · <code>n</code> deny")
 	}
 
 	return FormattedMessage{

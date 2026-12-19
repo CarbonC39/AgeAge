@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -27,11 +28,11 @@ type ApprovalReply struct {
 }
 
 type grantKey struct {
-	approver, session, version, action, scope string
+	approver, room, thread, session, version, tool, action, scope string
 }
 
 func (r ApprovalRequest) grantKey() grantKey {
-	return grantKey{r.ApproverID, r.SessionID, r.PolicyVersion, r.ActionKey, r.CanonicalScope}
+	return grantKey{r.ApproverID, r.RoomID, r.ThreadID, r.SessionID, r.PolicyVersion, r.Tool, r.ActionKey, r.CanonicalScope}
 }
 
 type pendingApproval struct {
@@ -48,7 +49,6 @@ type ApprovalManager struct {
 	pending map[string]*pendingApproval
 	events  map[string]string
 	grants  map[grantKey]struct{}
-	nextID  uint64
 }
 
 func NewApprovalManager(approverUsers []string) *ApprovalManager {
@@ -56,7 +56,6 @@ func NewApprovalManager(approverUsers []string) *ApprovalManager {
 		pending: make(map[string]*pendingApproval),
 		events:  make(map[string]string),
 		grants:  make(map[grantKey]struct{}),
-		nextID:  0x700,
 	}
 	m.SetApproverUsers(approverUsers)
 	return m
@@ -73,7 +72,7 @@ func (m *ApprovalManager) SetApproverUsers(approverUsers []string) {
 		}
 	}
 	for id, pending := range m.pending {
-		if len(m.users) == 0 || (pending.resolver != "" && !m.users[pending.resolver]) {
+		if len(m.users) == 0 || (pending.request.ApproverID != "" && !m.users[pending.request.ApproverID]) || (pending.resolver != "" && !m.users[pending.resolver]) {
 			m.revoke(id)
 		}
 	}
@@ -99,10 +98,17 @@ func (m *ApprovalManager) register(req ApprovalRequest, isCurrent func() bool) (
 		req.ArgsHash == "" || req.Tool == "" {
 		return ApprovalRequest{}, failure(ApprovalDenied, "Approval request is missing binding information.")
 	}
-	m.nextID++
-	req.RequestID = fmt.Sprintf("#%03X", m.nextID)
+	// Avoid reusing predictable short IDs across daemon restarts.
+	for {
+		var id [8]byte
+		rand.Read(id[:])
+		req.RequestID = fmt.Sprintf("#%X", id)
+		if m.pending[req.RequestID] == nil {
+			break
+		}
+	}
 	req.CreatedAt = time.Now()
-	req.AllowAlways = req.AllowAlways && req.ActionKey != "" && req.CanonicalScope != ""
+	req.AllowAlways = req.AllowAlways && req.Tool != "bash" && req.ActionKey != "" && req.CanonicalScope != ""
 	m.pending[req.RequestID] = &pendingApproval{request: req, done: make(chan struct{})}
 	return req, nil
 }
@@ -142,20 +148,13 @@ func (m *ApprovalManager) Resolve(reply ApprovalReply) error {
 	case shortID != "":
 		selected = m.pending[shortID]
 	default:
-		for _, p := range m.pending {
-			if matches(p) {
-				if selected != nil {
-					return &ErrorEnvelope{
-						Category: ApprovalDenied, Message: "Multiple approval requests are pending.",
-						Hint: "Reply directly to the specific approval card.",
-					}
-				}
-				selected = p
-			}
-		}
+		return &ErrorEnvelope{Category: ApprovalDenied, Message: "Approval requires a card or request ID.", Hint: "Reply directly to the specific approval card or include its #ID."}
 	}
 	if !matches(selected) || selected.eventID == "" {
 		return failure(NotFound, "No matching approval request is pending.")
+	}
+	if designated := selected.request.ApproverID; designated != "" && designated != reply.SenderID {
+		return failure(ApprovalDenied, "Only the designated approver may answer this request.")
 	}
 	if shortID != "" && selected.request.RequestID != shortID {
 		return failure(ApprovalDenied, "The approval ID does not match the replied-to card.")
@@ -253,13 +252,10 @@ func (m *ApprovalManager) matchingGrant(req ApprovalRequest) (string, bool) {
 		}
 		return "", false
 	}
-	for key := range m.grants {
-		if m.users[key.approver] &&
-			key.session == req.SessionID &&
-			key.version == req.PolicyVersion &&
-			key.action == req.ActionKey &&
-			key.scope == req.CanonicalScope {
-			return key.approver, true
+	for user := range m.users {
+		req.ApproverID = user
+		if _, ok := m.grants[req.grantKey()]; ok {
+			return user, true
 		}
 	}
 	return "", false

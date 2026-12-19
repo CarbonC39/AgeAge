@@ -388,6 +388,9 @@ func TestMatrixBridges(t *testing.T) {
 	if msg := receive(); msg.room != room || !strings.Contains(msg.payload["body"].(string), req.RequestID) {
 		t.Fatalf("unexpected approval card: %+v", msg)
 	}
+	if handled, _ := cb.ResolveReply(room, thread, session.ID, approver, "", "y"); handled {
+		t.Fatal("bare message was consumed as approval")
+	}
 	if handled, _ := cb.ResolveReply(room, thread, session.ID, requester, card, "y"); handled {
 		t.Fatal("non-approver resolved approval")
 	}

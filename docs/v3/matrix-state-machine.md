@@ -116,7 +116,7 @@ No "text-first timer" is used: **pure text triggers with zero artificial delay**
 
 ## 5. Approval Binding & Resolution
 
-Every approval request is an independent Matrix message carrying a short ID (e.g. `#7F2`), tool/action summary, writable scope (for `bash`) or overwrite byte count (for file ops), and reply instructions (`y`, optionally `a`, `n`).
+Every approval request is an independent Matrix message carrying a random 64-bit ID (e.g. `#73C0FABCC012785E`), tool/action summary, writable scope (for `bash`) or overwrite byte count (for file ops), and reply instructions (`y`, optionally `a`, `n`).
 
 ### Strong Binding Tuple
 
@@ -128,15 +128,15 @@ An approval object is bound to all 8 fields:
 
 ### Reply Matching Rules
 
-1. **Sender check**: `sender_id` MUST be in current `approver_users` (checked live, not from ingest cache).
+1. **Sender check**: If the request designates an approver, only that user may answer. `sender_id` MUST be in current `approver_users` (checked live, not from ingest cache).
 2. **Scope check**: `room_id` and `thread_id` must match the approval card.
 3. **Explicit reply**: If the user uses `m.in_reply_to` targeting the approval card's `event_id` (or includes `#<request_id>`), match that specific request.
-4. **Bare reply (`y` / `a` / `n`)**: Accepted **only** when the target `(room_id, thread_id, session_id)` has **exactly one** pending approval request. If multiple pending approvals exist, respond with a brief prompt instructing the approver to reply directly to the specific card or quote `#<ID>`.
+4. **Bare reply**: A decision requires a reply to the card or its explicit `#ID`. Standalone letters never grant permission.
 5. **Atomic single-use consumption**: Transition `pending -> resolved` once via compare-and-swap. Duplicate replies are rejected/ignored.
 6. **Pre-execution re-check**: Before executing the approved tool call, re-evaluate current `policy_version`, `args_hash`, and permission boundaries. If policy changed or `args_hash` differs, revoke the approval and fail closed.
 7. **Session grant (`a`)**:
    - Disabled (`AllowAlways = false`) for high-risk commands, credentials, and cross-domain sends.
-   - When allowed, cached under key `(approver_id, session_id, policy_version, action, canonical_scope)`.
+   - When allowed, cached under key `(approver_id, room_id, thread_id, session_id, policy_version, tool, action, canonical_scope)`.
 8. **Immediate revocation triggers**: Any of `!stop`, `!reload` (when permissions tighten or approver is removed), session switch, `!clear`, timeout, or send failure immediately revokes pending approvals.
 
 ---
@@ -190,8 +190,8 @@ Each active session owns a lightweight run slot with states:
 | 11 | 15s attachment buffer miss | `idle` | `t=0s` image (no mention); `t=16s` `@bot describe` | Image buffer expired; **0** downloads for old image |
 | 12 | Reply attachment lookup | `idle`, old image in `room_log` | `t=10m` user replies directly to old image with `@bot ocr` | Target attachment looked up from `room_log` and downloaded on demand |
 | 13 | Cross-origin redirect download | `idle` | Media download gets `302` to external host | `Authorization` header stripped; target re-validated against `network_policy` |
-| 14 | Approval bare reply (unique) | `waiting_approval` (`#7F2` only) | Approver sends `y` in same room/thread | `#7F2` consumed atomically; policy re-checked; tool runs |
-| 15 | Approval bare reply (ambiguous) | `waiting_approval` (`#7F2` and `#8A1`) | Approver sends `y` without replying to card | Neither consumed; bot asks approver to reply to a specific card |
+| 14 | Approval bare reply (unique) | `waiting_approval` (`#7F2` only) | Approver sends `y` without a card or ID | Card stays pending |
+| 15 | Approval bare reply (ambiguous) | `waiting_approval` (`#7F2` and `#8A1`) | Approver sends `y` without replying to card | Neither consumed |
 | 16 | Approval wrong role | `waiting_approval` (`#7F2`) | `trigger_user` not in `approver_users` sends `y` | Ignored; `#7F2` remains pending |
 | 17 | Approval policy drift | `waiting_approval` (`policy_v=1`) | `!reload` tightens rule (`policy_v=2`) then approver sends `y` | Revoked; tool does **not** execute |
 | 18 | High-risk `a` suppression | `waiting_approval` (high-risk) | Approval card rendered | `AllowAlways=false`; card offers only `y` / `n`; sending `a` is rejected |

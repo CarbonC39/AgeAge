@@ -59,10 +59,11 @@ func NewBash(cfg sandbox.Config, roots *RootSet) policy.Tool {
 				return result, nil
 			}},
 		classify: func(args bashArgs) (policy.ActionInfo, error) {
-			if _, err := workDir(args.CWD); err != nil {
+			dir, err := workDir(args.CWD)
+			if err != nil {
 				return policy.ActionInfo{}, err
 			}
-			summary := args.Command + "\nWritable mounts: " + strings.Join(cfg.RW, ", ")
+			summary := fmt.Sprintf("Shell %q in %q (backend=%s, network=%s)", args.Command, dir, cfg.Backend, cfg.Network)
 			return action(meta, "execute", "", summary), nil
 		},
 	}

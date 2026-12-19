@@ -101,7 +101,7 @@ func (cb matrixCallbacks) HasPendingApproval(room, thread, session string) bool 
 
 func (cb matrixCallbacks) ResolveReply(room, thread, session, sender, replyTo, text string) (bool, string) {
 	words := strings.Fields(strings.ToLower(text))
-	if !cb.approvals.IsApprover(sender) || !cb.approvals.HasPending(room, thread, session) || !slices.ContainsFunc(words, func(word string) bool {
+	if (replyTo == "" && len(words) == 1) || !cb.approvals.IsApprover(sender) || !cb.approvals.HasPending(room, thread, session) || !slices.ContainsFunc(words, func(word string) bool {
 		return word == "y" || word == "n" || word == "a"
 	}) || len(words) > 2 || (len(words) == 2 && !slices.ContainsFunc(words, func(word string) bool { return strings.HasPrefix(word, "#") })) {
 		return false, ""

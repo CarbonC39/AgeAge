@@ -301,7 +301,7 @@ func TestRuntimeToolOutputBudgetsAndVision(t *testing.T) {
 
 	storage.SetStagedMaxBytes(1)
 	failed := truncateResult(t.Context(), storage, session.ID, "bash", policy.ToolResult{Text: raw}, visionOffNotice)
-	if len(failed.Text) > toolInlineBytes || !strings.Contains(failed.Text, "could not be archived") || !strings.Contains(failed.Text, visionOffNotice) {
+	if len(failed.Text) > toolInlineBytes || !strings.Contains(failed.Text, "could not be archived: staging quota") || !strings.Contains(failed.Text, visionOffNotice) {
 		t.Fatal("archive failure discarded the warning or exceeded the inline budget")
 	}
 	header := "eof=false total_bytes=40000 next_start_byte=20480\n"
@@ -482,7 +482,7 @@ func TestSummaryHotPacksSignaturesAndUndo(t *testing.T) {
 				t.Fatal("compaction broke the retained tool group")
 			}
 			encoded, _ := json.Marshal(projected)
-			if failSummary && (!strings.Contains(string(encoded), "[Compaction fallback:") || !strings.Contains(string(encoded), "answer-one")) {
+			if failSummary && (!strings.Contains(text, "retryable=") || !strings.Contains(string(encoded), "[Compaction fallback:") || !strings.Contains(string(encoded), "answer-one")) {
 				t.Fatal("fallback omitted excerpts")
 			}
 			if !failSummary && strings.Contains(string(encoded), "source-one") {

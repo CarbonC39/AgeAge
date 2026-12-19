@@ -255,6 +255,7 @@ func (s *runState) toolReply(ctx context.Context, call llm.ToolCall, outcome cal
 	}
 
 	var refs []string
+	var refErr error
 	for _, value := range result.Resources {
 		ref, ok := strings.CutPrefix(value, attachmentPrefix)
 		if !ok {
@@ -264,7 +265,12 @@ func (s *runState) toolReply(ctx context.Context, call llm.ToolCall, outcome cal
 		if err == nil {
 			file.Close()
 			refs = append(refs, ref)
+		} else if refErr == nil {
+			refErr = err
 		}
+	}
+	if refErr != nil {
+		resource.Parts = append(resource.Parts, llm.ContentPart{Type: "text", Text: "[Could not open one or more tool attachments: " + failureNotice(refErr) + "]"})
 	}
 	refs = sortedUniqueCopy(refs)
 	s.pinFiles(refs)

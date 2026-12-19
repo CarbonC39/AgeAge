@@ -327,14 +327,7 @@ func (s *runState) saveTerminal(ctx context.Context, text string, cause error) e
 		return cause
 	}
 	if text == "" {
-		switch {
-		case errors.Is(cause, context.Canceled):
-			text = "Run canceled."
-		case errors.Is(cause, context.DeadlineExceeded):
-			text = "Run timed out."
-		default:
-			text = "Run failed."
-		}
+		text = failureNotice(cause)
 	}
 	return errors.Join(cause, s.append(ctx, historyRecord{
 		row: store.Message{TurnID: s.turnID, Kind: "assistant"},

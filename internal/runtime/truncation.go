@@ -53,7 +53,7 @@ func truncateResult(ctx context.Context, storage *store.Store, sessionID, tool s
 		}
 		return result
 	}
-	prefix := strings.Join(notices, "\n")
+	prefix := truncateUTF8(strings.Join(notices, "\n"), toolHeadBytes-1)
 	if result.Text == "" {
 		result.Text = prefix
 		return result
@@ -66,7 +66,7 @@ func truncateResult(ctx context.Context, storage *store.Store, sessionID, tool s
 		return result
 	}
 
-	notice := "\n[Output truncated; full output could not be archived]"
+	notice := "\n[Output truncated; full output could not be archived: storage unavailable (retryable=false)]"
 	if storage != nil {
 		file, err := storage.StageStream(ctx, sessionID, "tool_output", "output.txt", "text/plain",
 			strings.NewReader(result.Text), int64(len(result.Text)))
@@ -74,6 +74,8 @@ func truncateResult(ctx context.Context, storage *store.Store, sessionID, tool s
 			ref := attachmentPrefix + file.Ref
 			result.Resources = append(result.Resources, ref)
 			notice = "\n[Full output archived; ref: " + ref + "; use file_read to inspect]"
+		} else {
+			notice = "\n[Output truncated; full output could not be archived: " + failureNotice(err) + "]"
 		}
 	}
 	const gap = "\n[... output omitted ...]\n"
@@ -176,6 +178,8 @@ func (g *visionGuard) toolImages(ctx context.Context, storage *store.Store, sess
 				label = "[Image returned by tool; ref: " + attachmentPrefix + file.Ref + "]"
 				pin(file.Ref)
 				refs = append(refs, file.Ref)
+			} else {
+				label = "[Image returned inline. Could not archive image: " + failureNotice(err) + "]"
 			}
 		}
 		parts = append(parts, llm.ContentPart{Type: "text", Text: label}, imageContent(data, mime))

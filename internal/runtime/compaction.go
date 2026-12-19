@@ -385,21 +385,32 @@ func (e *Engine) compact(ctx context.Context, sessionID string, history []histor
 		return history, "", false, nil
 	}
 	summary := ""
+	reason := "No summary model configured (retryable=false)."
 	if e.summaryClient != nil {
 		input := summaryInput(split)
 		if llm.EstimateTokens(input, nil)+summaryMaxTokens <= e.contextWindow {
 			req := llm.ChatRequest{Model: e.summaryModel, Messages: input, MaxTokens: summaryMaxTokens}
 			response, err := e.complete(ctx, e.summaryClient, req, budget, false, nil)
-			if err == nil && !response.Refusal && !response.Truncated && response.FinishReason != "length" && response.FinishReason != "content_filter" && response.Message.Refusal == "" {
+			switch {
+			case err != nil:
+				reason = failureNotice(err)
+			case response.Refusal || response.FinishReason == "content_filter" || response.Message.Refusal != "":
+				reason = failureNotice(ErrRefusal)
+			case response.Truncated || response.FinishReason == "length":
+				reason = failureNotice(ErrTruncated)
+			default:
 				summary = strings.TrimSpace(messageText(response.Message))
+				reason = failureNotice(ErrEmptyResponse)
 			}
+		} else {
+			reason = failureNotice(ErrContextLimit)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return history, "", false, err
 	}
 	if summary == "" {
-		summary = fallbackSummary(split)
+		summary = "[Summary unavailable: " + reason + "]\n" + fallbackSummary(split)
 	}
 	snapshot, err := e.captureSnapshot(ctx, sessionID)
 	if err != nil {

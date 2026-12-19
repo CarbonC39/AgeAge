@@ -200,9 +200,30 @@ func NewClient(cfg Config) (*Client, error) {
 	return &Client{config: cfg, endpoint: u.String(), http: client}, nil
 }
 
+// RequestError keeps provider diagnostics available for logging while exposing
+// only a fixed operation description to downstream consumers.
+type RequestError struct {
+	Description string
+	Retryable   bool
+	cause       error
+}
+
+func (e *RequestError) Error() string {
+	if e.cause == nil {
+		return e.Description
+	}
+	return e.Description + ": " + e.cause.Error()
+}
+
+func (e *RequestError) Unwrap() error { return e.cause }
+
 type HTTPError struct {
 	StatusCode int
 	Body       string
+}
+
+func (e *HTTPError) Retryable() bool {
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500 && e.StatusCode < 600
 }
 
 func (e *HTTPError) Error() string {
@@ -267,33 +288,40 @@ func (c *Client) completeOnce(ctx context.Context, body []byte) (ChatResponse, b
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
-		return result, transient(err), 0, fmt.Errorf("send LLM request: %w", err)
+		failure := &RequestError{Description: "Failed to send LLM request", Retryable: transient(err), cause: err}
+		return result, failure.Retryable, 0, failure
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		status := response.StatusCode
-		retry := status == http.StatusTooManyRequests || status >= 500 && status < 600
-		data, _ := io.ReadAll(io.LimitReader(response.Body, 4<<10))
+		data, readErr := io.ReadAll(io.LimitReader(response.Body, (4<<10)+1))
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 16<<10))
-		excerpt := strings.Join(strings.Fields(string(data)), " ")
+		excerpt := strings.Join(strings.Fields(string(data[:min(len(data), 4<<10)])), " ")
+		if readErr != nil {
+			excerpt += " [error reading response body]"
+		} else if len(data) > 4<<10 {
+			excerpt += " [response body truncated]"
+		}
 		if c.config.APIKey != "" {
 			excerpt = strings.ReplaceAll(excerpt, c.config.APIKey, "[redacted]")
 		}
-		return result, retry, parseRetryAfter(response.Header.Get("Retry-After"), time.Now()), &HTTPError{StatusCode: status, Body: excerpt}
+		failure := &HTTPError{StatusCode: status, Body: excerpt}
+		return result, failure.Retryable(), parseRetryAfter(response.Header.Get("Retry-After"), time.Now()), failure
 	}
 	const maxResponseBytes = 32 << 20
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
-		return result, transient(err), 0, fmt.Errorf("read LLM response: %w", err)
+		failure := &RequestError{Description: "Failed to read LLM response", Retryable: transient(err), cause: err}
+		return result, failure.Retryable, 0, failure
 	}
 	if len(data) > maxResponseBytes {
-		return result, false, 0, errors.New("LLM response exceeded the size limit")
+		return result, false, 0, &RequestError{Description: "LLM response exceeded the size limit"}
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return result, true, 0, fmt.Errorf("read LLM response: %w", io.EOF)
+		return result, true, 0, &RequestError{Description: "LLM returned an empty response", Retryable: true, cause: io.EOF}
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
-		return result, false, 0, fmt.Errorf("decode LLM response: %w", err)
+		return result, false, 0, &RequestError{Description: "Failed to decode LLM response", cause: err}
 	}
 	return result, false, 0, nil
 }
@@ -310,7 +338,7 @@ func (c *Client) finish(req ChatRequest, response ChatResponse) (*Response, erro
 		c.config.Tracker.Add(usage)
 	}
 	if len(response.Choices) == 0 {
-		return nil, errors.New("LLM response contained no choices")
+		return nil, &RequestError{Description: "LLM response contained no choices"}
 	}
 	choice := response.Choices[0]
 	choice.Message.Content = stripLeadingThought(choice.Message.Content)
@@ -320,7 +348,7 @@ func (c *Client) finish(req ChatRequest, response ChatResponse) (*Response, erro
 		Truncated: choice.FinishReason == "length",
 	}
 	if !result.Refusal && !result.Truncated && !hasOutput(result.Message) {
-		return nil, errors.New("LLM response contained no message content or tool calls")
+		return nil, &RequestError{Description: "LLM response contained no message content or tool calls"}
 	}
 	return result, nil
 }

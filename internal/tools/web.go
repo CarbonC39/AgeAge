@@ -86,22 +86,41 @@ func NewWebFetch(options WebFetchOptions) policy.Tool {
 			}
 			text := string(body)
 			if contentType == "text/html" || contentType == "application/xhtml+xml" {
-				article, err := readability.FromReader(bytes.NewReader(body), response.Request.URL)
-				var converted string
-				if err != nil || article.Node == nil {
-					converted, err = markdown.ConvertString(string(body))
-				} else {
-					var nodeText []byte
-					nodeText, err = markdown.ConvertNode(article.Node)
-					converted = string(nodeText)
-				}
+				article, extractErr := readability.FromReader(bytes.NewReader(body), response.Request.URL)
+				text, err = convertHTML(body, article.Node, extractErr)
 				if err != nil {
-					return policy.ToolResult{Text: header}, retry("upstream_error", "Could not convert HTML to Markdown. "+err.Error())
+					return policy.ToolResult{Text: header}, err
 				}
-				text = string(converted)
 			}
 			return policy.ToolResult{Text: header + text}, nil
 		}}
+}
+
+func convertHTML(body []byte, article *html.Node, extractErr error) (string, error) {
+	var text, notice string
+	var err error
+	if extractErr != nil || article == nil {
+		if extractErr == nil {
+			extractErr = errors.New("no readable article found")
+		}
+		notice = fmt.Sprintf("Article extraction failed (%v). Using the full HTML page.\n", extractErr)
+		text, err = markdown.ConvertString(string(body))
+	} else {
+		var converted []byte
+		converted, err = markdown.ConvertNode(article)
+		text = string(converted)
+	}
+	if err == nil && strings.TrimSpace(text) == "" {
+		err = errors.New("no readable text in the converted document")
+	}
+	if err != nil {
+		return "", &policy.ErrorEnvelope{
+			Category: "upstream_error",
+			Message:  notice + "HTML to Markdown conversion failed: " + err.Error(),
+			Hint:     "Try a text version of the page or another source.",
+		}
+	}
+	return notice + text, nil
 }
 
 func textMediaType(contentType string) bool {
@@ -287,13 +306,14 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 			}
 			results, err := parseSearch(options.Provider, body)
 			if err != nil {
-				return policy.ToolResult{}, retry("upstream_error", "Could not parse search results. "+err.Error())
+				return policy.ToolResult{}, fail("upstream_error", fmt.Sprintf("Could not parse %s search results: %v", options.Provider, err))
 			}
 			var text strings.Builder
-			count := 0
+			count, invalid := 0, 0
 			for _, result := range results {
 				u, err := url.Parse(result.URL)
 				if err != nil || netpolicy.ValidateHTTPURL(u) != nil {
+					invalid++
 					continue
 				}
 				count++
@@ -301,6 +321,13 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 				if count == limit {
 					break
 				}
+			}
+			if invalid != 0 {
+				notice := fmt.Sprintf("Skipped %d %s search results with invalid URLs.", invalid, options.Provider)
+				if count == 0 {
+					return policy.ToolResult{}, fail("upstream_error", notice)
+				}
+				text.WriteString(notice)
 			}
 			if count == 0 {
 				return policy.ToolResult{Text: "No search results."}, nil
@@ -388,6 +415,9 @@ func parseSearch(provider string, body []byte) ([]searchResult, error) {
 	}
 	if provider == "brave" {
 		response.Results = response.Web.Results
+	}
+	if response.Results == nil {
+		return nil, errors.New("missing results array")
 	}
 	results := make([]searchResult, 0, len(response.Results))
 	for _, result := range response.Results {

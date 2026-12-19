@@ -19,7 +19,7 @@ import (
 
 type Engine struct {
 	CallTool      func(context.Context, string, map[string]any) (any, error)
-	IsIdempotent  func(string) bool
+	IsIdempotent  func(context.Context, string, map[string]any) bool
 	CallLLM       func(context.Context, string, string, bool) (any, error)
 	Notify        func(string)
 	NotifyContext func(context.Context, string) error
@@ -165,12 +165,6 @@ func (e *execution) tool(t *starlark.Thread, _ *starlark.Builtin, args starlark.
 	if e.engine.CallTool == nil {
 		return nil, errors.New("tool callback is unavailable")
 	}
-	if state.idempotentOnly && (e.engine.IsIdempotent == nil || !e.engine.IsIdempotent(name)) {
-		return nil, fmt.Errorf("%w: tool %q", errNonIdempotent, name)
-	}
-	if err := e.charge(state); err != nil {
-		return nil, err
-	}
 	dict := starlark.NewDict(len(kwargs))
 	for _, pair := range kwargs {
 		if err := dict.SetKey(pair[0], pair[1]); err != nil {
@@ -185,6 +179,12 @@ func (e *execution) tool(t *starlark.Thread, _ *starlark.Builtin, args starlark.
 	decoder := json.NewDecoder(bytes.NewBufferString(string(encoded.(starlark.String))))
 	decoder.UseNumber()
 	if err := decoder.Decode(&mapped); err != nil {
+		return nil, err
+	}
+	if state.idempotentOnly && (e.engine.IsIdempotent == nil || !e.engine.IsIdempotent(state.ctx, name, mapped)) {
+		return nil, fmt.Errorf("%w: tool %q", errNonIdempotent, name)
+	}
+	if err := e.charge(state); err != nil {
 		return nil, err
 	}
 	value, err := e.engine.CallTool(state.ctx, name, mapped)

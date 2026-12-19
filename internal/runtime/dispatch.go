@@ -136,12 +136,7 @@ func (s *runState) executeCalls(ctx context.Context, active map[string]mountedTo
 	return ctx.Err()
 }
 
-func canParallel(call llm.ToolCall, active map[string]mountedTool) (safe bool) {
-	defer func() {
-		if recover() != nil {
-			safe = false
-		}
-	}()
+func canParallel(call llm.ToolCall, active map[string]mountedTool) bool {
 	mounted, exists := active[call.Function.Name]
 	if !exists || call.Function.Name == "ask_user" {
 		return false
@@ -149,12 +144,20 @@ func canParallel(call llm.ToolCall, active map[string]mountedTool) (safe bool) {
 	if _, control := mounted.tool.(controlTool); control {
 		return call.Function.Name == "delegate"
 	}
-	meta := mounted.tool.Meta()
+	return isReadOnlyIdempotent(mounted.tool, json.RawMessage(call.Function.Arguments))
+}
+
+func isReadOnlyIdempotent(tool policy.Tool, raw json.RawMessage) (safe bool) {
+	defer func() {
+		if recover() != nil {
+			safe = false
+		}
+	}()
+	meta := tool.Meta()
 	if !meta.ReadOnly || !meta.Idempotent || meta.UntrustedMCP {
 		return false
 	}
-	if classifier, ok := mounted.tool.(policy.ActionClassifier); ok {
-		raw := json.RawMessage(call.Function.Arguments)
+	if classifier, ok := tool.(policy.ActionClassifier); ok {
 		if !json.Valid(raw) {
 			return false
 		}

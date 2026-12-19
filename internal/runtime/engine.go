@@ -33,6 +33,27 @@ var (
 	ErrRepeatedTool  = errors.New("tool call repeatedly failed")
 )
 
+// EmptyResponseError identifies the step that could not produce a final response.
+type EmptyResponseError struct {
+	Stage        string
+	Iteration    int
+	FinishReason string
+	LastRole     string
+}
+
+func (e *EmptyResponseError) Error() string {
+	detail := fmt.Sprintf("model step %s (iteration %d)", e.Stage, e.Iteration)
+	if e.LastRole != "" {
+		detail += fmt.Sprintf(", last role %q", e.LastRole)
+	}
+	if e.FinishReason != "" {
+		detail += fmt.Sprintf(", finish reason %q", e.FinishReason)
+	}
+	return detail
+}
+
+func (e *EmptyResponseError) Unwrap() error { return ErrEmptyResponse }
+
 type LLMClient interface {
 	Complete(context.Context, llm.ChatRequest) (*llm.Response, error)
 }
@@ -179,9 +200,10 @@ type TurnRequest struct {
 	RequesterID, Skill       string
 	Retry                    bool
 	MaxIterations            int
-	AllowedTools             []string
-	Unattended, Cron, Admin  bool
-	Progress                 ProgressCallbacks
+	// Nil inherits mounted tools. A non-nil list restricts them to its intersection, and an empty list allows none.
+	AllowedTools            []string
+	Unattended, Cron, Admin bool
+	Progress                ProgressCallbacks
 }
 
 type TurnResult struct {
@@ -487,39 +509,63 @@ func (e *Engine) UndoLastTurn(ctx context.Context, sessionID string) (int, error
 	return 0, nil
 }
 
+// WorkflowToolIsIdempotent checks the concrete action on the tool mounted for this caller.
+func (e *Engine) WorkflowToolIsIdempotent(ctx context.Context, scope policy.DispatchRequest, name string, raw json.RawMessage) bool {
+	tool, scope, err := e.workflowTool(ctx, scope, name)
+	if err != nil {
+		return false
+	}
+	if (scope.AllowedTools != nil && !slices.Contains(scope.AllowedTools, name)) ||
+		(scope.ParentTools != nil && !slices.Contains(scope.ParentTools, name)) ||
+		(scope.Cron && strings.HasPrefix(name, "cron_")) {
+		return false
+	}
+	return isReadOnlyIdempotent(tool, raw)
+}
+
 // DispatchWorkflowTool applies the workflow caller's session and parent capabilities.
 func (e *Engine) DispatchWorkflowTool(ctx context.Context, scope policy.DispatchRequest, name, raw string) (policy.ToolResult, error) {
+	tool, scope, err := e.workflowTool(ctx, scope, name)
+	if err != nil {
+		return policy.ToolResult{}, err
+	}
+	dispatcher, err := e.dispatcher.WithTools(tool)
+	if err != nil {
+		return policy.ToolResult{}, err
+	}
+	scope.Tool, scope.Args = name, raw
+	return dispatcher.Dispatch(ctx, scope)
+}
+
+func (e *Engine) workflowTool(ctx context.Context, scope policy.DispatchRequest, name string) (policy.Tool, policy.DispatchRequest, error) {
 	if name == "workflow_run" {
-		return policy.ToolResult{}, &policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "Nested workflow runs are unavailable."}
+		return nil, scope, &policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "Nested workflow runs are unavailable."}
 	}
 	caller, _ := ctx.Value(toolContextKey{}).(*toolContext)
 	if caller != nil {
 		scope = caller.run.scope
 		scope.AllowedTools = slices.Sorted(maps.Keys(caller.active))
-		if tool := caller.active[name].tool; tool != nil {
-			dispatcher, err := e.dispatcher.WithTools(tool)
-			if err != nil {
-				return policy.ToolResult{}, err
-			}
-			scope.Tool, scope.Args = name, raw
-			if name == "open_pack" || name == "delegate" || name == "update_todos" {
-				return policy.ToolResult{}, &policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "This runtime control is unavailable inside a workflow."}
-			}
-			return dispatcher.Dispatch(ctx, scope)
+		tool := caller.active[name].tool
+		if tool == nil {
+			return nil, scope, &policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "Tool is unavailable to the workflow caller."}
 		}
-		return policy.ToolResult{}, &policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "Tool is unavailable to the workflow caller."}
+		if name == "open_pack" || name == "delegate" || name == "update_todos" {
+			return nil, scope, &policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "This runtime control is unavailable inside a workflow."}
+		}
+		return tool, scope, nil
 	}
+
 	session, err := e.session(ctx, scope.SessionID)
 	if err != nil {
-		return policy.ToolResult{}, err
+		return nil, scope, err
 	}
 	active, err := e.sessionTools(ctx, session)
 	if err != nil {
-		return policy.ToolResult{}, err
+		return nil, scope, err
 	}
 	tool := active[name].tool
 	if tool == nil || name == "delegate" || name == "update_todos" {
-		return policy.ToolResult{}, &policy.ErrorEnvelope{Category: policy.NotFound, Message: "Tool is unavailable in this workflow session."}
+		return nil, scope, &policy.ErrorEnvelope{Category: policy.NotFound, Message: "Tool is unavailable in this workflow session."}
 	}
 	if name == "open_pack" {
 		tool = tools.NewOpenPack(e.availablePacks, func(ctx context.Context, name string) (string, error) {
@@ -527,10 +573,5 @@ func (e *Engine) DispatchWorkflowTool(ctx context.Context, scope policy.Dispatch
 			return outcome.Result.Text, err
 		})
 	}
-	d, err := e.dispatcher.WithTools(tool)
-	if err != nil {
-		return policy.ToolResult{}, err
-	}
-	scope.Tool, scope.Args = name, raw
-	return d.Dispatch(ctx, scope)
+	return tool, scope, nil
 }

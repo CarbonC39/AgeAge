@@ -209,23 +209,6 @@ func (s *Scheduler) claim(ctx context.Context, id string, slot int64) (store.Job
 	return s.Store.ClaimJobRun(ctx, id, slot, fmt.Sprintf("%s/%d", id, slot))
 }
 
-// RunNow uses the same overlap guard as the automatic scheduler.
-func (s *Scheduler) RunNow(ctx context.Context, id string) (string, error) {
-	if InCronContext(ctx) {
-		return "", cronDenied()
-	}
-	s.mu.Lock()
-	job, found, err := s.Store.GetJob(ctx, id)
-	if err != nil || !found {
-		s.mu.Unlock()
-		if err == nil {
-			err = store.ErrNotFound
-		}
-		return "", err
-	}
-	return s.runNowLocked(ctx, job)
-}
-
 func (s *Scheduler) runNowLocked(ctx context.Context, job store.Job) (string, error) {
 	run, err := s.claimManualLocked(ctx, job)
 	if err != nil {

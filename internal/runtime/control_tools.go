@@ -37,8 +37,14 @@ func (t controlTool) Execute(ctx context.Context, raw json.RawMessage) (policy.T
 	return t.execute(ctx, caller, raw)
 }
 
+const OpenPackToolName = "open_pack"
+
+// TodoTool and DelegateTool are the controls mounted by the built-in packs.
+func TodoTool() policy.Tool     { return todoUpdater }
+func DelegateTool() policy.Tool { return newDelegateTool() }
+
 var packLoader = controlTool{
-	name: "open_pack", description: "Open an on-demand tool pack, skill, or workflow.",
+	name: OpenPackToolName, description: "Open an on-demand tool pack, skill, or workflow.",
 	meta:   policy.ToolMeta{ReadOnly: true, Idempotent: true, Risk: policy.Low},
 	schema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1,"description":"Name of the pack, skill, or workflow to open."}}}`),
 	execute: func(ctx context.Context, caller *toolContext, raw json.RawMessage) (policy.ToolResult, error) {

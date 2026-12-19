@@ -20,7 +20,13 @@ import (
 )
 
 const Version = "3.0.0"
-const shutdownTimeout = 25 * time.Second
+const (
+	// The shutdown and forced-close timeouts together must stay below systemd TimeoutStopSec (30s).
+	shutdownTimeout     = 25 * time.Second
+	forceCloseTimeout   = 5 * time.Second
+	signalReloadTimeout = 30 * time.Second
+	periodicGCTimeout   = time.Minute
+)
 
 type Options struct {
 	Paths             config.InstancePaths
@@ -142,7 +148,7 @@ func RunDaemon(ctx context.Context, opts Options) (err error) {
 			if done, admitted := a.beginWork(); admitted {
 				go func() {
 					defer done()
-					reloadCtx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+					reloadCtx, cancel := context.WithTimeout(a.ctx, signalReloadTimeout)
 					defer cancel()
 					if _, err := a.reload(reloadCtx, false, false); err != nil {
 						a.report("reload", err)
@@ -217,7 +223,7 @@ func (a *application) periodicGC(interval time.Duration) {
 		case <-a.ctx.Done():
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
+			ctx, cancel := context.WithTimeout(a.ctx, periodicGCTimeout)
 			_, err := (controlHandler{a}).GC(ctx, ctl.GCRequest{})
 			cancel()
 			if a.ctx.Err() == nil && err != nil {
@@ -265,7 +271,7 @@ func (a *application) forceCloseProcesses() error {
 	}
 	a.stateMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), forceCloseTimeout)
 	defer cancel()
 	done := make(chan error, len(snapshots))
 	for _, s := range snapshots {

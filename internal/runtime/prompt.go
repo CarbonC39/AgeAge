@@ -67,8 +67,9 @@ type TodoItem struct {
 
 // TailContext holds ephemeral trailing state appended only when non-empty.
 type TailContext struct {
-	ContextMD string
-	Todos     []TodoItem
+	ContextMD          string
+	Todos              []TodoItem
+	RemindPendingTodos bool
 }
 
 // BuildStaticSystemPrompt builds the deterministic, byte-stable messages[0]
@@ -337,8 +338,9 @@ func formatRoomLogLine(e RoomContextEntry) string {
 	return prefix.String() + body
 }
 
-// BuildDynamicTail builds the ephemeral trailing block containing only
-// non-empty <context_notes> and/or <todos>. Returns "" when both are empty.
+const todoReminder = "[Some todos are still pending or in progress. Continue the work, or explain what is blocking it.]"
+
+// BuildDynamicTail builds the ephemeral trailing context notes, todos, and reminder.
 func BuildDynamicTail(tail TailContext) string {
 	var parts []string
 
@@ -364,6 +366,9 @@ func BuildDynamicTail(tail TailContext) string {
 		}
 	}
 
+	if tail.RemindPendingTodos {
+		parts = append(parts, todoReminder)
+	}
 	return strings.Join(parts, "\n\n")
 }
 

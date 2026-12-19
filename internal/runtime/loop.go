@@ -29,6 +29,8 @@ type runState struct {
 	vision  *visionGuard
 	budget  *runBudget
 
+	pendingFinal *llm.Message
+
 	progress           ProgressCallbacks
 	progressMu         *sync.Mutex
 	activeSkills       map[string]bool
@@ -112,6 +114,12 @@ func (s *runState) drain(ctx context.Context) (int, error) {
 		s.emit(s.progress.OnWaiting, ProgressEvent{Label: "Waiting for follow-up input"})
 	}
 	inputs := s.handle.Drain(ctx)
+	if len(inputs) > 0 && s.pendingFinal != nil {
+		if err := s.appendAssistant(ctx, *s.pendingFinal); err != nil {
+			return 0, err
+		}
+		s.pendingFinal = nil
+	}
 	for _, input := range inputs {
 		if err := s.appendInput(ctx, "steering", inputText(input.Text, input.Attachments), input.EventID, input.Attachments); err != nil {
 			return 0, err
@@ -120,7 +128,7 @@ func (s *runState) drain(ctx context.Context) (int, error) {
 	return len(inputs), ctx.Err()
 }
 
-func (e *Engine) complete(ctx context.Context, client LLMClient, req llm.ChatRequest, budget *runBudget, main bool) (*llm.Response, error) {
+func (e *Engine) complete(ctx context.Context, client LLMClient, req llm.ChatRequest, budget *runBudget, main bool, onStart func()) (*llm.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -135,6 +143,9 @@ func (e *Engine) complete(ctx context.Context, client LLMClient, req llm.ChatReq
 	reservation := estimated + req.MaxTokens
 	budget.reserved += reservation
 	budget.mu.Unlock()
+	if onStart != nil {
+		onStart()
+	}
 	response, err := client.Complete(ctx, req)
 	budget.mu.Lock()
 	defer budget.mu.Unlock()
@@ -143,7 +154,7 @@ func (e *Engine) complete(ctx context.Context, client LLMClient, req llm.ChatReq
 		return nil, err
 	}
 	if response == nil {
-		return nil, ErrEmptyResponse
+		return nil, &EmptyResponseError{Stage: "nil_response"}
 	}
 	usage := response.Usage
 	if usage.PromptTokens <= 0 {
@@ -157,9 +168,6 @@ func (e *Engine) complete(ctx context.Context, client LLMClient, req llm.ChatReq
 	budget.usage.Add(usage)
 	if main {
 		e.usage.Add(usage)
-	}
-	if budget.tokens > e.maxTokens {
-		return response, ErrRunTokens
 	}
 	return response, ctx.Err()
 }
@@ -176,6 +184,15 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 		result.Tokens = s.budget.tokens - startTokens
 		result.Usage = s.budget.usage.Snapshot()
 	}()
+	// Keep the last candidate if the follow-up response cannot be used.
+	defer func() {
+		if err != nil && s.pendingFinal != nil {
+			if saveErr := s.appendAssistant(ctx, *s.pendingFinal); saveErr != nil {
+				err = errors.Join(err, saveErr)
+			}
+			s.pendingFinal = nil
+		}
+	}()
 	nudges := 0
 
 	for result.Iterations < iterationLimit {
@@ -183,7 +200,7 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			return result, err
 		}
 		if len(s.history) > 0 && s.history[len(s.history)-1].msg.Role == "assistant" {
-			return result, ErrEmptyResponse
+			return result, &EmptyResponseError{Stage: "history_tail", Iteration: result.Iterations + 1, LastRole: "assistant"}
 		}
 		active, tail, err := s.stepInputs(ctx, fixed)
 		if err != nil {
@@ -192,7 +209,7 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 		defs, names := toolDefinitions(active)
 		prompt := s.prompt(tail)
 		if len(prompt) > 0 && prompt[len(prompt)-1].Role == "assistant" {
-			return result, ErrEmptyResponse
+			return result, &EmptyResponseError{Stage: "prompt_tail", Iteration: result.Iterations + 1, LastRole: "assistant"}
 		}
 		estimated := llm.EstimateTokens(prompt, defs)
 		projected := max(estimated, s.lastPromptActual+estimated-s.lastPromptEstimate) + e.outputTokens
@@ -216,19 +233,34 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			return result, ErrContextLimit
 		}
 
-		s.emit(s.progress.OnPhase, ProgressEvent{Label: "Thinking"})
-		result.Iterations++
 		resp, err := e.complete(ctx, e.client, llm.ChatRequest{
 			Model: e.model, Messages: prompt, Tools: defs, MaxTokens: e.outputTokens, Temperature: &e.temperature,
-		}, s.budget, true)
+		}, s.budget, true, func() {
+			result.Iterations++
+			s.emit(s.progress.OnPhase, ProgressEvent{Label: "Thinking"})
+		})
 		if err != nil {
+			var empty *EmptyResponseError
+			if errors.As(err, &empty) && empty != nil {
+				detail := *empty
+				detail.Iteration = result.Iterations
+				return result, &detail
+			}
 			return result, err
 		}
 		s.lastPromptEstimate, s.lastPromptActual = estimated, resp.Usage.PromptTokens
 
+		s.budget.mu.Lock()
+		overBudget := s.budget.tokens > e.maxTokens
+		s.budget.mu.Unlock()
+
 		message := resp.Message
 		message.Role = "assistant"
 		text := strings.TrimSpace(messageText(message))
+		if overBudget && len(message.ToolCalls) > 0 {
+			return result, ErrRunTokens
+		}
+		s.pendingFinal = nil
 		switch {
 		case resp.Refusal || message.Refusal != "" || resp.FinishReason == "content_filter":
 			result.Text, result.Refusal = text, true
@@ -246,15 +278,13 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			}
 			continue
 		case text == "":
-			return result, ErrEmptyResponse
+			return result, &EmptyResponseError{Stage: "empty_final_text", Iteration: result.Iterations, FinishReason: resp.FinishReason}
 		}
 
-		if err := s.append(ctx, historyRecord{
-			row: store.Message{TurnID: s.turnID, Kind: "assistant"}, msg: message,
-		}); err != nil {
-			return result, err
-		}
 		if s.handle != nil && s.handle.pending() {
+			if err := s.appendAssistant(ctx, message); err != nil {
+				return result, err
+			}
 			accepted, err := s.drain(ctx)
 			if err != nil {
 				return result, err
@@ -262,13 +292,12 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			if accepted > 0 {
 				continue
 			}
-		}
-		if pendingTodos(s.todos) && nudges < 2 {
+		} else if result.Iterations < iterationLimit && !overBudget && pendingTodos(s.todos) && nudges < 2 {
 			nudges++
-			if err := s.appendInput(ctx, "resource", "[Some todos are still pending or in progress. Continue the work, or explain what is blocking it.]", "", nil); err != nil {
-				return result, err
-			}
+			s.pendingFinal = &message
 			continue
+		} else if err := s.appendAssistant(ctx, message); err != nil {
+			return result, err
 		}
 		if s.handle == nil || s.handle.TryFinish() {
 			result.Text = text
@@ -276,6 +305,12 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 		}
 	}
 	return result, ErrIterations
+}
+
+func (s *runState) appendAssistant(ctx context.Context, message llm.Message) error {
+	return s.append(ctx, historyRecord{
+		row: store.Message{TurnID: s.turnID, Kind: "assistant"}, msg: message,
+	})
 }
 
 func pendingTodos(todos []TodoItem) bool {
@@ -336,6 +371,9 @@ func (s *runState) prompt(tail string) []llm.Message {
 			}
 		}
 	}
+	if s.pendingFinal != nil {
+		messages = append(messages, *s.pendingFinal)
+	}
 	if tail != "" {
 		messages = append(messages, llm.Message{Role: "user", Content: tail})
 	}
@@ -375,19 +413,23 @@ func (s *runState) compactPrompt(ctx context.Context, projected int) (bool, erro
 }
 
 func (s *runState) stepInputs(ctx context.Context, fixed map[string]mountedTool) (map[string]mountedTool, string, error) {
+	tail := TailContext{Todos: s.todos, RemindPendingTodos: s.pendingFinal != nil}
 	if fixed != nil {
-		return fixed, BuildDynamicTail(TailContext{Todos: s.todos}), nil
+		return fixed, BuildDynamicTail(tail), nil
 	}
 	session, err := s.engine.session(ctx, s.scope.SessionID)
 	if err != nil {
 		return nil, "", err
 	}
 	active, err := s.engine.sessionTools(ctx, session)
-	return filterTools(active, s.scope.AllowedTools), BuildDynamicTail(TailContext{
-		ContextMD: session.ContextMD, Todos: s.todos,
-	}), err
+	if err != nil {
+		return nil, "", err
+	}
+	tail.ContextMD = session.ContextMD
+	return filterTools(active, s.scope.AllowedTools), BuildDynamicTail(tail), nil
 }
 
+// filterTools inherits the mounted set for nil and intersects it with any explicit list. An empty list allows none.
 func filterTools(active map[string]mountedTool, allowed []string) map[string]mountedTool {
 	if allowed == nil {
 		return active

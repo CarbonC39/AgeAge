@@ -24,29 +24,6 @@ import (
 	"ageage/internal/workflow"
 )
 
-var packTools = map[string][]string{
-	"fs":        {"file_read", "file_write", "file_edit", "file_delete", "grep", "glob"},
-	"bash":      {"bash"},
-	"web":       {"web_search", "web_fetch"},
-	"send_file": {"send_file"},
-	"memory":    {"memory_read", "memory_write", "chat_history"},
-	"interact":  {"ask_user", "update_todos"},
-	"cron":      {"cron_list", "cron_upsert", "cron_manage"},
-	"workflow":  {"workflow_list", "workflow_check", "workflow_run"},
-	"delegate":  {"delegate"},
-	"browser":   {"browser_navigate", "browser_action", "browser_content", "browser_screenshot"},
-}
-
-func KnownTools() map[string]bool {
-	names := map[string]bool{"open_pack": true}
-	for _, members := range packTools {
-		for _, name := range members {
-			names[name] = true
-		}
-	}
-	return names
-}
-
 func validateExtensions(paths config.InstancePaths, cfg *config.Config, ext *config.ExtSnapshot) error {
 	known := knownWorkflowTools(cfg)
 	for _, endpoint := range []string{cfg.WebSearch.BaseURL, cfg.WebSearch.SearXNGURL} {
@@ -60,7 +37,7 @@ func validateExtensions(paths config.InstancePaths, cfg *config.Config, ext *con
 	}
 	enabled := make(map[string]bool)
 	for _, name := range slices.Concat(cfg.Tools.Always, cfg.Tools.OnDemand) {
-		if _, ok := packTools[name]; !ok {
+		if _, ok := builtinPackSpecs[name]; !ok {
 			return fmt.Errorf("unknown tool pack %q", name)
 		}
 		if enabled[name] {
@@ -69,13 +46,13 @@ func validateExtensions(paths config.InstancePaths, cfg *config.Config, ext *con
 		enabled[name] = true
 	}
 	for name := range cfg.MCP.Servers {
-		if _, exists := packTools[name]; exists || name == "open_pack" {
+		if _, exists := builtinPackSpecs[name]; exists || name == runtime.OpenPackToolName {
 			return fmt.Errorf("MCP server %q collides with a built-in pack", name)
 		}
 		enabled[name] = true
 	}
 	for name, skill := range ext.Skills {
-		if enabled[name] || name == "open_pack" {
+		if enabled[name] || name == runtime.OpenPackToolName {
 			return fmt.Errorf("skill %q collides with a tool pack", name)
 		}
 		for _, required := range skill.Requires {
@@ -177,62 +154,6 @@ func (a *application) wire(s *snapshot, secrets map[string]string) (err error) {
 	return err
 }
 
-func (a *application) builtinPacks(s *snapshot, secrets map[string]string) map[string]runtime.Pack {
-	cfg, sb := s.cfg, sandboxConfig(s.cfg)
-	converters := make(map[string]tools.ConverterCommand)
-	for name, def := range cfg.Multimodal.Converters {
-		extensions := def.Extensions
-		if len(extensions) == 0 {
-			extensions = []string{name}
-		}
-		for _, extension := range extensions {
-			converters[strings.TrimPrefix(strings.ToLower(extension), ".")] = tools.ConverterCommand{
-				Command: def.Command, Args: def.Args, Timeout: seconds(def.TimeoutSec)}
-		}
-	}
-	converter := tools.NewConverter(tools.ConverterOptions{Commands: converters, Sandbox: sb})
-	search := cfg.WebSearch
-	apiKey, endpoint := secrets["web_search.api_key"], search.BaseURL
-	switch search.Backend {
-	case "brave":
-		if secrets["web_search.brave_api_key"] != "" {
-			apiKey = secrets["web_search.brave_api_key"]
-		}
-	case "tavily":
-		if secrets["web_search.tavily_api_key"] != "" {
-			apiKey = secrets["web_search.tavily_api_key"]
-		}
-	case "searxng":
-		if search.SearXNGURL != "" {
-			endpoint = search.SearXNGURL
-		}
-	}
-	memory := tools.NewMemoryTools(tools.MemoryOptions{DataDir: a.paths.DataDir, Store: a.db,
-		MaxBytes: cfg.Memory.MaxBytes, ContextMaxChars: cfg.Memory.ContextMaxChars, Mutex: &a.memoryMu})
-	memory = append(memory, tools.NewChatHistory(a.db))
-	return map[string]runtime.Pack{
-		"fs": {Description: "Read, edit, and search mounted files.", Tools: []policy.Tool{
-			tools.NewFileRead(tools.FileReadOptions{Roots: s.roots, Store: a.db, Converter: converter,
-				Vision: cfg.Multimodal.Vision, MaxImageBytes: cfg.Multimodal.MaxAttachmentBytes}),
-			tools.NewFileWrite(s.roots), tools.NewFileEdit(s.roots), tools.NewFileDelete(s.roots),
-			tools.NewGrep(sb, s.roots), tools.NewGlob(sb, s.roots)}},
-		"bash": {Description: "Run commands in the configured sandbox.", Tools: []policy.Tool{tools.NewBash(sb, s.roots)}},
-		"web": {Description: "Search and fetch public web pages.", Tools: []policy.Tool{
-			tools.NewWebSearch(tools.WebSearchOptions{Provider: search.Backend, Endpoint: endpoint, APIKey: apiKey,
-				Network: tools.NewNetworkPolicy(search.AllowedDomains, search.BlockedDomains), MaxResults: search.MaxResults, Timeout: seconds(search.TimeoutSec), Logger: a.log}),
-			tools.NewWebFetch(tools.WebFetchOptions{Network: tools.NewNetworkPolicy(cfg.WebFetch.AllowedDomains, nil), Store: a.db,
-				Timeout: seconds(cfg.WebFetch.TimeoutSec), MaxBinaryBytes: cfg.WebFetch.MaxBytes})}},
-		"send_file": {Description: "Deliver files to the current destination.", Tools: []policy.Tool{
-			tools.NewSendFile(tools.SendFileOptions{Roots: s.roots, Store: a.db, Send: a.sendFile})}},
-		"memory":   {Description: "Manage memory and inspect conversation history.", Tools: memory},
-		"interact": {Description: "Ask for input and update the current plan.", Tools: []policy.Tool{tools.NewAskUser(a.askUser)}},
-		"cron":     {Description: "Manage scheduled jobs.", Tools: a.scheduler.Tools()},
-		"workflow": {Description: "Check and run Starlark workflows.", Tools: s.workflowEng.SnapshotTools(s.workflowSources, knownWorkflowTools(cfg), workflowLimits(cfg))},
-		"delegate": {Description: "Delegate a bounded task to a sub-agent."},
-		"browser":  {Description: "Use the browser to inspect and interact with public websites.", Tools: s.browser.Tools()},
-	}
-}
-
 func workflowLimits(cfg *config.Config) workflow.Limits {
 	return workflow.Limits{Timeout: seconds(cfg.Limits.RunTimeoutSec), MaxTokens: cfg.Limits.MaxRunTokens}
 }
@@ -267,9 +188,9 @@ func (a *application) workflowHost(s *snapshot, base llm.Config, secrets map[str
 			result, err := s.runtime.DispatchWorkflowTool(ctx, runScope(ctx).dispatch, name, string(raw))
 			return result.Text, err
 		},
-		IsIdempotent: func(name string) bool {
-			// Composite tool calls require argument-level classification.
-			return slices.Contains([]string{"file_read", "grep", "glob", "memory_read", "chat_history", "web_fetch", "web_search", "cron_list", "workflow_list", "workflow_check"}, name)
+		IsIdempotent: func(ctx context.Context, name string, args map[string]any) bool {
+			raw, err := json.Marshal(args)
+			return err == nil && s.runtime.WorkflowToolIsIdempotent(ctx, runScope(ctx).dispatch, name, raw)
 		},
 		CallLLM: func(ctx context.Context, prompt, tier string, extract bool) (any, error) {
 			model := s.cfg.LLM.Model

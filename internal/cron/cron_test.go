@@ -113,9 +113,6 @@ func TestOverlapAndRecursiveDenial(t *testing.T) {
 				t.Errorf("%s: %v", tool.Name(), err)
 			}
 		}
-		if _, err := scheduler.RunNow(ctx, job.ID); err == nil {
-			t.Error("recursive run succeeded")
-		}
 		<-release
 		return "", nil
 	}
@@ -126,9 +123,6 @@ func TestOverlapAndRecursiveDenial(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("scheduled run did not start")
 	}
-	if _, err := scheduler.RunNow(t.Context(), job.ID); err == nil || !strings.Contains(err.Error(), "already running") {
-		t.Errorf("unexpected manual overlap result: %v", err)
-	}
 	unblock()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -136,23 +130,6 @@ func TestOverlapAndRecursiveDenial(t *testing.T) {
 	saved, _, err := database.GetJob(t.Context(), job.ID)
 	if err != nil || saved.Enabled {
 		t.Fatalf("one-shot job remains enabled: %+v, %v", saved, err)
-	}
-}
-
-func TestRejectSameSessionManualWait(t *testing.T) {
-	database := openStore(t, t.TempDir())
-	session, err := database.GetOrCreateActiveSession(t.Context(), "room", "thread")
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, err := database.CreateJob(t.Context(), store.Job{Name: "test", ScheduleKind: "once", TargetKind: "task", RoomID: "room", ThreadID: "thread"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scheduler := NewScheduler(database, nil, nil)
-	ctx := WithScope(t.Context(), Scope{SessionID: session.ID})
-	if _, err := scheduler.RunNow(ctx, job.ID); err == nil || !strings.Contains(err.Error(), "current session") {
-		t.Fatalf("unexpected manual result: %v", err)
 	}
 }
 

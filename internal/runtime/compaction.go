@@ -389,7 +389,7 @@ func (e *Engine) compact(ctx context.Context, sessionID string, history []histor
 		input := summaryInput(split)
 		if llm.EstimateTokens(input, nil)+summaryMaxTokens <= e.contextWindow {
 			req := llm.ChatRequest{Model: e.summaryModel, Messages: input, MaxTokens: summaryMaxTokens}
-			response, err := e.complete(ctx, e.summaryClient, req, budget, false)
+			response, err := e.complete(ctx, e.summaryClient, req, budget, false, nil)
 			if err == nil && !response.Refusal && !response.Truncated && response.FinishReason != "length" && response.FinishReason != "content_filter" && response.Message.Refusal == "" {
 				summary = strings.TrimSpace(messageText(response.Message))
 			}

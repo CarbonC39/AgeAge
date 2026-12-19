@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -153,7 +154,16 @@ func TestRuntimeNudgesOnlyOpenTodos(t *testing.T) {
 				if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "<todos>") {
 					t.Fatal("missing todo tail")
 				}
-				return finalText("Done for now"), nil
+				if calls > 2 {
+					tail := req.Messages[len(req.Messages)-1]
+					draft := req.Messages[len(req.Messages)-2]
+					if tail.Role != "user" || !strings.Contains(tail.Content, todoReminder) ||
+						draft.Role != "assistant" || draft.Content != fmt.Sprintf("Candidate %d", calls-1) {
+						t.Fatalf("incorrect request-only continuation: draft=%+v tail=%+v", draft, tail)
+					}
+					assertTodoHistory(t, s, session.ID, nil)
+				}
+				return finalText(fmt.Sprintf("Candidate %d", calls)), nil
 			})})
 			result, err := e.RunTurn(t.Context(), TurnRequest{SessionID: session.ID, Text: "Make a plan", Progress: ProgressCallbacks{
 				OnPlanUpdated: func(event ProgressEvent) {
@@ -167,9 +177,10 @@ func TestRuntimeNudgesOnlyOpenTodos(t *testing.T) {
 			if status == "done" {
 				want = 2
 			}
-			if err != nil || result.Text == "" || calls != want || plans != 1 {
+			if err != nil || result.Text != fmt.Sprintf("Candidate %d", want) || calls != want || plans != 1 {
 				t.Fatalf("result=%+v error=%v calls=%d plans=%d", result, err, calls, plans)
 			}
+			assertTodoHistory(t, s, session.ID, []string{result.Text})
 		})
 	}
 }

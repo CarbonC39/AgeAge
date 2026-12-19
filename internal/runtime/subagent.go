@@ -18,12 +18,15 @@ import (
 
 type SubAgentRequest struct {
 	SessionID, Task, TaskContext string
-	ParentTools, AllowedTools    []string
-	Depth, MaxIterations         int
-	Timeout                      time.Duration
-	ApproverID                   string
-	Unattended, Cron             bool
-	Progress                     ProgressCallbacks
+	ParentTools                  []string
+	// Nil inherits the parent's available tools. A non-nil list restricts them to its intersection,
+	// and an empty list allows none.
+	AllowedTools         []string
+	Depth, MaxIterations int
+	Timeout              time.Duration
+	ApproverID           string
+	Unattended, Cron     bool
+	Progress             ProgressCallbacks
 }
 
 type runBudget struct {

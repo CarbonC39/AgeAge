@@ -105,14 +105,25 @@ func TestRetryIdempotence(t *testing.T) {
 		return "ok", nil
 	}}
 	path := sourceFile(t, `def run(input):
-    return retry(tool, "example", times=2, backoff=0)
+    return retry(tool, "example", mode="read", times=2, backoff=0)
 `)
 	if _, err := engine.RunFile(t.Context(), path, "", Limits{}); err == nil || calls != 0 {
 		t.Fatalf("non-idempotent tool ran: calls=%d err=%v", calls, err)
 	}
-	engine.IsIdempotent = func(string) bool { return true }
+	engine.IsIdempotent = func(_ context.Context, name string, args map[string]any) bool {
+		return name == "example" && args["mode"] == "read"
+	}
 	if output, err := engine.RunFile(t.Context(), path, "", Limits{}); err != nil || output != "ok" || calls != 2 {
 		t.Fatalf("output=%q calls=%d err=%v", output, calls, err)
+	}
+	source := []byte(`def run(input):
+    denied = attempt(retry, tool, "example", mode="write", times=2, backoff=0)
+    if denied.ok:
+        return "unauthorized retry"
+    return retry(tool, "example", mode="read", times=2, backoff=0)
+`)
+	if output, err := engine.RunSource(t.Context(), "retry.star", source, "", Limits{MaxCalls: 1}); err != nil || output != "ok" || calls != 3 {
+		t.Fatalf("rejected retry spent a call: output=%q calls=%d err=%v", output, calls, err)
 	}
 }
 
@@ -130,7 +141,7 @@ func TestDocumentedWorkflowExample(t *testing.T) {
 			}
 			return "page content", nil
 		},
-		IsIdempotent: func(name string) bool { return name == "web_fetch" },
+		IsIdempotent: func(_ context.Context, name string, _ map[string]any) bool { return name == "web_fetch" },
 		CallLLM: func(_ context.Context, prompt, tier string, jsonMode bool) (any, error) {
 			if !strings.HasSuffix(prompt, "page content") || !jsonMode {
 				t.Fatalf("invalid documented LLM call: %s", prompt)

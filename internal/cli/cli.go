@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"ageage/internal/app"
@@ -27,7 +28,7 @@ type options struct {
 }
 
 func Execute() error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return NewRootCmd().ExecuteContext(ctx)
 }
@@ -322,8 +323,12 @@ func (o *options) executeRun(cmd *cobra.Command, client *ctl.Client, request ctl
 	if err := client.Run(cmd.Context(), request, key, &result); err != nil {
 		return err
 	}
+	var runErr error
+	if result.Status == "failed" {
+		runErr = fmt.Errorf("run failed (%s)", result.StopReason)
+	}
 	if o.json {
-		return printJSON(cmd, result)
+		return errors.Join(printJSON(cmd, result), runErr)
 	}
 	for _, note := range result.Notifications {
 		if err := printLine(cmd, note); err != nil {
@@ -340,7 +345,7 @@ func (o *options) executeRun(cmd *cobra.Command, client *ctl.Client, request ctl
 			return err
 		}
 	}
-	return nil
+	return runErr
 }
 
 func (o *options) run() *cobra.Command {

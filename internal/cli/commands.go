@@ -185,8 +185,14 @@ func (o *options) cron() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if item.name == "run" && wait && (result["status"] == "failed" || result["status"] == "interrupted") {
+					return errors.Join(printJSON(cmd, result), fmt.Errorf("cron job %s %s", id, result["status"]))
+				}
 				if o.json || item.name == "run" {
 					return printJSON(cmd, result)
+				}
+				if item.name == "remove" {
+					return printLine(cmd, fmt.Sprintf("Removed job %s", id))
 				}
 				return printLine(cmd, fmt.Sprintf("Updated job %s", id))
 			})}

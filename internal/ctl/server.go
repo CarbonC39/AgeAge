@@ -311,12 +311,13 @@ func (a *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key := r.Header.Get("Idempotency-Key")
 	var entry *cachedRequest
+	var scope string
 	if endpoint.idempotent && key != "" {
 		if len(key) > 256 {
 			writeAPIError(w, invalid("Idempotency key exceeds 256 bytes."))
 			return
 		}
-		scope := r.Method + " " + r.URL.Path + " " + key
+		scope = r.Method + " " + r.URL.Path + " " + key
 		var status int
 		var payload []byte
 		entry, status, payload, err = a.beginRequest(scope, sha256.Sum256(body))
@@ -331,7 +332,7 @@ func (a *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			if entry.response == nil {
+			if a.requests[scope] == entry && entry.response == nil {
 				delete(a.requests, scope)
 			}
 		}()
@@ -343,9 +344,15 @@ func (a *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = ctx.Err()
 	}
 	payload, status := encodeResponse(result, status, err)
+	var apiErr *APIError
+	retryable := errors.As(err, &apiErr) && apiErr != nil && apiErr.Retryable
 	if entry != nil {
 		a.mu.Lock()
-		entry.response, entry.status, entry.expires = payload, status, time.Now().Add(10*time.Minute)
+		if retryable || status == 429 || status == 409 || status == 499 || status >= 500 {
+			delete(a.requests, scope)
+		} else {
+			entry.response, entry.status, entry.expires = payload, status, time.Now().Add(10*time.Minute)
+		}
 		a.mu.Unlock()
 	}
 	writeJSONBytes(w, status, payload)

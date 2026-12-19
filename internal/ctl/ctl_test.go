@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,4 +373,33 @@ func TestListenWithHeldLock(t *testing.T) {
 	newLock, err := AcquireInstanceLock(lockPath)
 	must(t, err)
 	must(t, newLock.Close())
+}
+
+type retryReloadHandler struct {
+	testHandler
+	status, calls int
+}
+
+func (h *retryReloadHandler) Reload(context.Context, ReloadRequest) (any, error) {
+	h.calls++
+	return nil, &APIError{Status: h.status, Code: "temporary", Message: "Try again", Retryable: h.status == 400}
+}
+
+func TestRetryableIdempotentResponsesAreNotCached(t *testing.T) {
+	for _, status := range []int{400, 409, 429, 499, 503} {
+		handler := &retryReloadHandler{status: status}
+		api := &controlAPI{handler: handler, draining: &atomic.Bool{}, requests: make(map[string]*cachedRequest)}
+		for range 2 {
+			req := httptest.NewRequest("POST", "/v1/reload", strings.NewReader(`{}`))
+			req.Header.Set("Idempotency-Key", "retry")
+			res := httptest.NewRecorder()
+			api.ServeHTTP(res, req)
+			if res.Code != status {
+				t.Fatalf("wanted %d: %d %s", status, res.Code, res.Body.String())
+			}
+		}
+		if handler.calls != 2 {
+			t.Fatalf("status %d cached, calls=%d", status, handler.calls)
+		}
+	}
 }

@@ -74,13 +74,14 @@ func TestInitAndConfigCheck(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	valid := strings.Replace(string(actual), `backend = "bwrap"`, `backend = "none"`, 1)
+	valid = strings.Replace(valid, `network = "deny"`, `network = "allow"`, 1)
 	writeCLIFile(t, paths.ConfigFile(), valid)
 	if output, err := executeCommand(t.Context(), flags, "config", "check"); err != nil || !strings.Contains(output, "Configuration is valid") {
 		t.Fatalf("config check failed: %s %v", output, err)
 	}
 	for _, test := range []struct{ name, config, expected string }{
 		{"unknown key", valid + "\n[unknown]\nfield=1\n", "unknown configuration keys"},
-		{"invalid TOML", "[llm\n", "decode config"},
+		{"invalid TOML", "[llm\n", "invalid TOML syntax"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writeCLIFile(t, paths.ConfigFile(), test.config)
@@ -96,7 +97,7 @@ func TestOfflineGCUsesInstanceLock(t *testing.T) {
 	if _, err := executeCommand(t.Context(), flags, "init", "--minimal"); err != nil {
 		t.Fatal(err)
 	}
-	writeCLIFile(t, paths.ConfigFile(), "[llm]\nmodel = 'unused'\n[sandbox]\nbackend = 'none'\n")
+	writeCLIFile(t, paths.ConfigFile(), "[llm]\nmodel = 'unused'\n[sandbox]\nbackend = 'none'\nnetwork = 'allow'\n")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	lifetime, stop := context.WithCancel(ctx)

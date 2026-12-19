@@ -359,7 +359,7 @@ func TestDispatcherApprovalLifecycle(t *testing.T) {
 func TestScopedCredentialsAndScrubbing(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.ConfigDir = t.TempDir()
-	cfg.Rules = []Rule{{Tool: "**", Action: Allow}}
+	cfg.Rules = []Rule{{Tool: "bash", Command: "echo {{cred:service}}", Action: Allow}, {Tool: "**", Action: Allow}}
 	cfg.Credentials = []CredentialRule{
 		{Tool: "remote", ActionKey: "remote/send", CanonicalScope: "https://service.example.org", Field: "token", Name: "service"},
 		{Tool: "bash", ActionKey: "bash", CanonicalScope: "anything", Field: "command", Name: "service"},
@@ -618,7 +618,7 @@ func TestPolicyCommandPatterns(t *testing.T) {
 		{Deny, "rm *", "rm -rf /home/u/notes", true},
 		{Deny, "*", "", false},
 		{Ask, "git ?tatus", "git status", true},
-		{Allow, "git *", "git status", true},
+		{Allow, "git *", "git status", false},
 		{Allow, "git status; true", "git status; true", true},
 	} {
 		if got := commandMatches(Rule{Action: tc.action, Command: tc.pattern}, tc.command); got != tc.want {

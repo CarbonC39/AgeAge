@@ -87,7 +87,8 @@ match  = { tool = "bash" }
 action = "ask"
 ```
 
-- `match`: optional fields `tool` (glob), `risk` (`"low" | "medium" | "high"`), `read_only` (bool), `path` (`doublestar/v4` glob), `command` (wildcard glob across `/`).
+- `match`: optional fields `tool` (glob), `risk` (`"low" | "medium" | "high"`), `read_only` (bool), `path` (`doublestar/v4` glob), `command` (whole command, with `*` and `?` wildcards for `ask` and `deny`).
+- Bash auto-approval requires `tool = "bash"` and an exact, nonempty `command`, e.g. `match = { tool = "bash", command = "git status" }`. Broader allow rules are skipped for Bash. Shell expansion, working directory, and repository settings still affect an exact command. Restrict `path` to a trusted working directory or keep interactive approval.
 - `action`: `"allow"`, `"ask"`, or `"deny"`.
 - Built-in read-only tools and `memory_write` default to `allow` inside hard boundaries. External MCP tools default to `ask` unless `trusted = true` is set on the server.
 - `open_pack` never expands authorization.

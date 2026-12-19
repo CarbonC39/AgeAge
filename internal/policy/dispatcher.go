@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -106,7 +107,11 @@ func prepareConfig(cfg *Config) error {
 		return errors.New("policy version and argument parser are required")
 	}
 	if cfg.HomeDir == "" {
-		cfg.HomeDir, _ = os.UserHomeDir()
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("resolve policy home directory: %w", err)
+		}
+		cfg.HomeDir = home
 	}
 	if cfg.WorkDir == "" {
 		cwd, err := os.Getwd()
@@ -195,13 +200,23 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	d.mu.RLock()
 	cfg := d.config
 	d.mu.RUnlock()
-	var secretValues []string
+	stage := "policy checks"
+	// Never format a panic value. Tools and scrubbers may panic with credentials.
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = failure(Internal, "Tool execution failed unexpectedly.")
+			_, file, line, _ := runtime.Caller(2)
 			result = ToolResult{}
+			err = &ErrorEnvelope{Category: Internal,
+				Message: fmt.Sprintf("Tool %.128q panicked during %s (%T at %s:%d).", req.Tool, stage, recovered, filepath.Base(file), line),
+				Hint:    "Check the tool implementation and any partial side effects before retrying."}
 		}
+	}()
+	var secretValues []string
+	defer func() {
+		previous := stage
+		stage = "result redaction"
 		result, err = scrubResult(result, err, cfg.Scrub, secretValues)
+		stage = previous
 	}()
 
 	if cfg.IsCurrent != nil && !cfg.IsCurrent() {
@@ -239,6 +254,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 
 	// 3. Repair and canonicalize arguments before hashing them.
+	stage = "argument parsing"
 	raw, err := cfg.ParseArgs(req.Args)
 	if err != nil {
 		return ToolResult{}, failure(InvalidArgs, "Tool arguments are invalid JSON: "+err.Error())
@@ -262,6 +278,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	hash := hex.EncodeToString(sum[:])
 
 	// 4. Classify the concrete operation and enforce the remaining ceiling checks.
+	stage = "action classification"
 	info := ActionInfo{Meta: meta, ActionKey: req.Tool, ActionLabel: req.Tool}
 	command, _ := args["command"].(string)
 	if composite {
@@ -329,6 +346,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 
 	// 6. Resolve an interactive approval if required.
+	stage = "approval"
 	approver := req.ApproverID
 	if action == Ask {
 		approval := ApprovalRequest{
@@ -348,6 +366,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 
 	// 7. Substitute credentials only into explicitly authorized fields.
+	stage = "credential resolution"
 	if hasCredentials {
 		references, err = cfg.credentialReferences(info, args)
 		if err != nil {
@@ -381,6 +400,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 		scope.RunID = req.RunID
 	}
 	scope.Unattended = scope.Unattended || req.Unattended || req.Cron
+	stage = "execution"
 	result, err = tool.Execute(WithCallerScope(ctx, scope), canonical)
 	if ctx.Err() != nil {
 		return ToolResult{}, contextFailure(ctx.Err())
@@ -400,6 +420,11 @@ func (cfg Config) allowPaths(paths []checkedPath, meta ToolMeta) bool {
 func (cfg Config) evaluate(info ActionInfo, paths []checkedPath, command string) Action {
 	meta := info.Meta
 	for _, rule := range cfg.Rules {
+		// Shell arguments can themselves select programs or change their behavior.
+		// Only an explicit, exact bash command may bypass approval.
+		if meta.Name == "bash" && rule.Action == Allow && (rule.Tool != "bash" || rule.Command == "") {
+			continue
+		}
 		if !match(rule.Tool, meta.Name) || !commandMatches(rule, command) ||
 			(rule.Risk != "" && rule.Risk != string(meta.Risk)) ||
 			(rule.ReadOnly != nil && *rule.ReadOnly != meta.ReadOnly) {
@@ -437,7 +462,7 @@ func commandMatches(rule Rule, command string) bool {
 	if !strings.ContainsAny(pattern, "*?") {
 		return pattern == command
 	}
-	if rule.Action == Allow && (strings.ContainsAny(command, ";|&`\n\r") || strings.Contains(command, "$(")) {
+	if rule.Action == Allow {
 		return false
 	}
 	expr := regexp.QuoteMeta(pattern)

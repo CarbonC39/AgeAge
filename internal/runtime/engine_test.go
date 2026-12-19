@@ -260,7 +260,7 @@ func TestRuntimeToolOutputBudgetsAndVision(t *testing.T) {
 	}}})
 	var replies []llm.Message
 	e := newTestEngine(t, EngineOptions{
-		Store: storage, Packs: catalog, Policy: policy.Config{WorkDir: work, RW: []string{work}, Rules: []policy.Rule{{Tool: "bash", Action: policy.Allow}, {Tool: image.Name(), Action: policy.Allow}}},
+		Store: storage, Packs: catalog, Policy: policy.Config{WorkDir: work, RW: []string{work}, Rules: []policy.Rule{{Tool: "bash", Command: "printf 'beginning\n'; head -c 30720 /dev/zero | tr '\\000' b; printf ending >&2; exit 7", Action: policy.Allow}, {Tool: image.Name(), Action: policy.Allow}}},
 		Client: modelFunc(func(_ context.Context, req llm.ChatRequest) (*llm.Response, error) {
 			if len(req.Messages) == 2 {
 				return toolCalls(modelCall("read", "file_read", "{}"), modelCall("archive", "bash", `{"command":"printf 'beginning\n'; head -c 30720 /dev/zero | tr '\\000' b; printf ending >&2; exit 7"}`), modelCall("vision", image.Name(), "{}")), nil

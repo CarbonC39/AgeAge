@@ -205,6 +205,11 @@ func TestLiveBubblewrap(t *testing.T) {
 	}
 	for _, network := range []string{"allow", "deny"} {
 		t.Run(network, func(t *testing.T) {
+			if network == "allow" {
+				if _, err := exec.LookPath("socat"); err != nil {
+					t.Skip("socat is not installed")
+				}
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			home := t.TempDir()

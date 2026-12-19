@@ -1,197 +1,20 @@
 package tools
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
-	"slices"
-	"strings"
-	"sync"
 	"time"
+
+	"ageage/internal/netpolicy"
 )
 
-type ipResolver interface {
-	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
-}
-
-// NetworkPolicy validates HTTP destinations and owns a reusable transport.
-// Its zero value is ready for use.
-type NetworkPolicy struct {
-	allowedDomains, blockedDomains []string
-	resolver                       ipResolver
-	dial                           func(context.Context, string, string) (net.Conn, error)
-	once                           sync.Once
-	transport                      *publicTransport
-}
-
-func NewNetworkPolicy(allowed, blocked []string) *NetworkPolicy {
-	return &NetworkPolicy{allowedDomains: slices.Clone(allowed), blockedDomains: slices.Clone(blocked)}
-}
-
-type publicTransport struct {
-	*http.Transport
-	policy *NetworkPolicy
-}
-
-func (t *publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.policy.validateDestination(req.URL); err != nil {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
-		return nil, err
-	}
-	return t.Transport.RoundTrip(req)
-}
+type NetworkPolicy = netpolicy.NetworkPolicy
 
 var publicNetwork NetworkPolicy
 
-var blockedNetworks = [...]netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-}
-
-var errNetworkPolicy = errors.New("destination blocked by the network policy")
-
-func blockedIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" {
-		return true
-	}
-	for _, prefix := range blockedNetworks {
-		if prefix.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
-func (p *NetworkPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
-	var addresses []netip.Addr
-	if addr, err := netip.ParseAddr(host); err == nil {
-		addresses = []netip.Addr{addr}
-	} else {
-		resolver := p.resolver
-		if resolver == nil {
-			resolver = net.DefaultResolver
-		}
-		lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		addresses, err = resolver.LookupNetIP(lookupCtx, "ip", host)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(addresses) == 0 {
-		return nil, fmt.Errorf("DNS returned no addresses for %q", host)
-	}
-	for _, addr := range addresses {
-		if blockedIP(addr) {
-			return nil, fmt.Errorf("%w: %s resolves to %s", errNetworkPolicy, host, addr)
-		}
-	}
-	return addresses, nil
-}
-
-func validateHTTPURL(raw *url.URL) error {
-	if raw == nil || (raw.Scheme != "http" && raw.Scheme != "https") || raw.Hostname() == "" || raw.Opaque != "" {
-		return fmt.Errorf("%w: an absolute HTTP or HTTPS URL is required", errNetworkPolicy)
-	}
-	if raw.User != nil || strings.Contains(raw.Host, "%") {
-		return fmt.Errorf("%w: URL credentials and IPv6 zone identifiers are forbidden", errNetworkPolicy)
-	}
-	return nil
-}
-
-func (p *NetworkPolicy) ValidateURL(ctx context.Context, raw *url.URL) error {
-	if err := p.validateDestination(raw); err != nil {
-		return err
-	}
-	_, err := p.resolve(ctx, raw.Hostname())
-	return err
-}
-
-func ValidateURL(ctx context.Context, raw *url.URL) error {
-	return publicNetwork.ValidateURL(ctx, raw)
-}
-
-func (p *NetworkPolicy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	addresses, err := p.resolve(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	dial := p.dial
-	if dial == nil {
-		dial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	}
-	var failure error
-	for _, addr := range addresses {
-		conn, err := dial(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		failure = errors.Join(failure, err)
-	}
-	return nil, failure
-}
-
-func (p *NetworkPolicy) NewHTTPClient(timeout time.Duration) *http.Client {
-	p.once.Do(func() {
-		p.transport = &publicTransport{policy: p, Transport: &http.Transport{
-			DialContext:            p.DialContext,
-			ForceAttemptHTTP2:      true,
-			MaxIdleConns:           100,
-			IdleConnTimeout:        90 * time.Second,
-			TLSHandshakeTimeout:    10 * time.Second,
-			ExpectContinueTimeout:  time.Second,
-			MaxResponseHeaderBytes: 1 << 20,
-		}}
-	})
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: p.transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			if err := p.ValidateURL(req.Context(), req.URL); err != nil {
-				return err
-			}
-			first := via[0].URL
-			if !strings.EqualFold(first.Host, req.URL.Host) || first.Scheme != req.URL.Scheme {
-				req.Header.Del("X-Subscription-Token")
-				req.Header.Del("Authorization")
-			}
-			return nil
-		},
-	}
+func NewNetworkPolicy(allowed, blocked []string) *NetworkPolicy {
+	return netpolicy.NewNetworkPolicy(allowed, blocked)
 }
 
 func NewHTTPClient(timeout time.Duration) *http.Client {
-	return publicNetwork.NewHTTPClient(timeout)
-}
-
-func (p *NetworkPolicy) validateDestination(raw *url.URL) error {
-	if err := validateHTTPURL(raw); err != nil {
-		return err
-	}
-	host := strings.TrimSuffix(strings.ToLower(raw.Hostname()), ".")
-	matches := func(domain string) bool {
-		domain = strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(domain), "*."), ".")
-		return domain != "" && (host == domain || strings.HasSuffix(host, "."+domain))
-	}
-	if slices.ContainsFunc(p.blockedDomains, matches) || (len(p.allowedDomains) > 0 && !slices.ContainsFunc(p.allowedDomains, matches)) {
-		return fmt.Errorf("%w: hostname is outside the configured domains", errNetworkPolicy)
-	}
-	return nil
+	return netpolicy.NewHTTPClient(timeout)
 }

@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
+
+	"ageage/internal/netpolicy"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/id"
@@ -28,8 +31,9 @@ var (
 
 // MediaClient streams media through the Matrix homeserver and validates external redirects.
 type MediaClient struct {
-	Client      *mautrix.Client
-	ValidateURL func(context.Context, *url.URL) error
+	Client            *mautrix.Client
+	externalTransport http.RoundTripper
+	ValidateURL       func(context.Context, *url.URL) error
 
 	uploadLimit atomic.Pointer[uploadConfig]
 }
@@ -209,6 +213,18 @@ func (m *MediaClient) download(ctx context.Context, path mautrix.PrefixableURLPa
 	client := m.httpClient()
 	// Redirects use presigned URLs. Cookies and credentials must stay on the homeserver.
 	client.Jar = nil
+	if client.Timeout <= 0 || client.Timeout > 30*time.Second {
+		client.Timeout = 30 * time.Second
+	}
+	originTransport := client.Transport
+	if originTransport == nil {
+		originTransport = http.DefaultTransport
+	}
+	externalTransport := m.externalTransport
+	if externalTransport == nil {
+		externalTransport = netpolicy.NewTransport()
+	}
+	client.Transport = mediaTransport{origin: request.URL, trusted: originTransport, public: externalTransport}
 	redirected := false
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		redirected = true
@@ -224,11 +240,13 @@ func (m *MediaClient) download(ctx context.Context, path mautrix.PrefixableURLPa
 			return errors.New("invalid Matrix media redirect URL")
 		}
 		if !sameOrigin(next.URL, previous.URL) {
-			if m.ValidateURL == nil {
-				return errors.New("cross-origin Matrix media redirect requires URL validation")
+			if err := netpolicy.ValidateHTTPURL(next.URL); err != nil {
+				return err
 			}
-			if err := m.ValidateURL(next.Context(), next.URL); err != nil {
-				return fmt.Errorf("validate Matrix media redirect: %w", err)
+			if m.ValidateURL != nil {
+				if err := m.ValidateURL(next.Context(), next.URL); err != nil {
+					return fmt.Errorf("validate Matrix media redirect: %w", err)
+				}
 			}
 		}
 		return nil
@@ -293,4 +311,16 @@ func (r *boundedDownload) Read(p []byte) (int, error) {
 		return 0, ErrDownloadTooLarge
 	}
 	return 0, err
+}
+
+type mediaTransport struct {
+	origin          *url.URL
+	trusted, public http.RoundTripper
+}
+
+func (t mediaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if sameOrigin(t.origin, req.URL) {
+		return t.trusted.RoundTrip(req)
+	}
+	return t.public.RoundTrip(req)
 }

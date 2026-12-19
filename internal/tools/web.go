@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"ageage/internal/netpolicy"
 	"ageage/internal/policy"
 	"ageage/internal/store"
 
@@ -48,7 +49,7 @@ func NewWebFetch(options WebFetchOptions) policy.Tool {
 	meta := readMeta("web_fetch")
 	meta.Network = true
 	return tool[webFetchArgs]{meta, "Fetch an HTTP URL and return readable text or a staged attachment.",
-		object(schema{"url": nonempty(), "timeout_seconds": integer(1, 60)}, "url"),
+		object(schema{"url": described("HTTP or HTTPS URL to fetch.", nonempty()), "timeout_seconds": described("Maximum time to wait, in seconds.", integer(1, 60))}, "url"),
 		func(ctx context.Context, args webFetchArgs) (policy.ToolResult, error) {
 			ctx, cancel := context.WithTimeout(ctx, seconds(args.TimeoutSeconds, timeout))
 			defer cancel()
@@ -86,13 +87,14 @@ func NewWebFetch(options WebFetchOptions) policy.Tool {
 			text := string(body)
 			if contentType == "text/html" || contentType == "application/xhtml+xml" {
 				article, err := readability.FromReader(bytes.NewReader(body), response.Request.URL)
-				if err != nil {
-					return policy.ToolResult{Text: header}, retry("upstream_error", "Could not extract readable HTML. "+err.Error())
+				var converted string
+				if err != nil || article.Node == nil {
+					converted, err = markdown.ConvertString(string(body))
+				} else {
+					var nodeText []byte
+					nodeText, err = markdown.ConvertNode(article.Node)
+					converted = string(nodeText)
 				}
-				if article.Node == nil {
-					return policy.ToolResult{Text: header}, retry("upstream_error", "The page did not contain readable article content.")
-				}
-				converted, err := markdown.ConvertNode(article.Node)
 				if err != nil {
 					return policy.ToolResult{Text: header}, retry("upstream_error", "Could not convert HTML to Markdown. "+err.Error())
 				}
@@ -137,7 +139,7 @@ func stageResponse(ctx context.Context, options WebFetchOptions, response *http.
 }
 
 func doWebRequest(network *NetworkPolicy, client *http.Client, request *http.Request) (*http.Response, error) {
-	if err := network.ValidateURL(request.Context(), request.URL); err != nil {
+	if err := network.ValidateDestination(request.URL); err != nil {
 		return nil, webTransportError(err)
 	}
 	response, err := client.Do(request)
@@ -149,7 +151,7 @@ func doWebRequest(network *NetworkPolicy, client *http.Client, request *http.Req
 
 func webTransportError(err error) error {
 	switch {
-	case errors.Is(err, errNetworkPolicy):
+	case errors.Is(err, netpolicy.ErrBlocked):
 		return &policy.ErrorEnvelope{
 			Category: policy.NetworkBlocked, Message: err.Error(),
 			Hint: "Use a public HTTP or HTTPS URL whose redirects also resolve to public addresses.",
@@ -183,12 +185,12 @@ func responseError(response *http.Response, reader *bufio.Reader) error {
 		}
 		return &policy.ErrorEnvelope{Category: "upstream_error", Message: header, Hint: hint}
 	}
-	if status < 200 || status >= 300 {
-		return &policy.ErrorEnvelope{Category: "upstream_error", Retryable: status >= 500, Message: header}
-	}
 	if challengePage(response, reader) {
 		return &policy.ErrorEnvelope{Category: "upstream_error", Message: header,
 			Hint: "The server returned a bot challenge. Use an official API or another public source."}
+	}
+	if status < 200 || status >= 300 {
+		return &policy.ErrorEnvelope{Category: "upstream_error", Retryable: status >= 500, Message: header}
 	}
 	return nil
 }
@@ -202,7 +204,7 @@ func challengePage(response *http.Response, reader *bufio.Reader) bool {
 	}
 	sample, _ := reader.Peek(4096)
 	lower := strings.ToLower(string(sample))
-	return strings.Contains(lower, "/cdn-cgi/challenge-platform") || strings.Contains(lower, "cf-chl-") ||
+	return (response.StatusCode != http.StatusOK && (strings.Contains(lower, "/cdn-cgi/challenge-platform") || strings.Contains(lower, "cf-chl-"))) ||
 		strings.Contains(lower, "<title>just a moment")
 }
 
@@ -217,6 +219,7 @@ type WebSearchOptions struct {
 }
 
 type webSearchArgs struct {
+	APIKey     string `json:"api_key"`
 	Query      string `json:"query"`
 	MaxResults int    `json:"max_results"`
 	Count      int    `json:"count"`
@@ -240,8 +243,8 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 	client := options.Network.NewHTTPClient(defaultDuration(options.Timeout, 20*time.Second))
 	meta := readMeta("web_search")
 	meta.Network = true
-	return tool[webSearchArgs]{meta, "Search the web using the configured provider.",
-		object(schema{"query": nonempty(), "max_results": integer(1, 20), "count": integer(1, 20)}, "query"),
+	return classifiedTool[webSearchArgs]{tool: tool[webSearchArgs]{meta, "Search the web using the configured provider.",
+		object(schema{"api_key": described("Optional API credential for the configured search provider.", nonempty()), "query": described("Search terms.", nonempty()), "max_results": described("Maximum number of search results.", integer(1, 20)), "count": described("Number of search results to return.", integer(1, 20))}, "query"),
 		func(ctx context.Context, args webSearchArgs) (policy.ToolResult, error) {
 			limit := args.Count
 			if limit == 0 {
@@ -255,12 +258,20 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 				limit = 5
 			}
 			limit = min(limit, maximum)
-			request, err := options.searchRequest(ctx, args.Query, limit)
+			requestOptions := options
+			requestClient := client
+			if args.APIKey != "" {
+				requestOptions.APIKey = args.APIKey
+				noRedirect := *client
+				noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+				requestClient = &noRedirect
+			}
+			request, err := requestOptions.searchRequest(ctx, args.Query, limit)
 			if err != nil {
 				return policy.ToolResult{}, err
 			}
 			options.Logger.DebugContext(ctx, "Web search requested", "provider", options.Provider)
-			response, err := doWebRequest(options.Network, client, request)
+			response, err := doWebRequest(options.Network, requestClient, request)
 			if err != nil {
 				return policy.ToolResult{}, err
 			}
@@ -282,7 +293,7 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 			count := 0
 			for _, result := range results {
 				u, err := url.Parse(result.URL)
-				if err != nil || validateHTTPURL(u) != nil {
+				if err != nil || netpolicy.ValidateHTTPURL(u) != nil {
 					continue
 				}
 				count++
@@ -295,7 +306,15 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 				return policy.ToolResult{Text: "No search results."}, nil
 			}
 			return policy.ToolResult{Text: strings.TrimSpace(text.String())}, nil
-		}}
+		}}, classify: func(args webSearchArgs) (policy.ActionInfo, error) {
+		target := options
+		target.APIKey = "classification"
+		req, err := target.searchRequest(context.Background(), args.Query, 1)
+		if err != nil {
+			return policy.ActionInfo{}, err
+		}
+		return action(meta, "search", req.URL.Scheme+"://"+req.URL.Host, "Search "+req.URL.Hostname()), nil
+	}}
 }
 
 func (o WebSearchOptions) searchRequest(ctx context.Context, query string, count int) (*http.Request, error) {

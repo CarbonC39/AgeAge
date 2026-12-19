@@ -104,6 +104,7 @@ func (m *MediaClient) Upload(ctx context.Context, filename, mime string, r io.Re
 		return "", err
 	}
 	client := m.httpClient()
+	client.Timeout = transferTimeout(size)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if mime == "" {
 		mime = "application/octet-stream"
@@ -183,6 +184,13 @@ func (m *MediaClient) httpClient() http.Client {
 	return *http.DefaultClient
 }
 
+// Allow 30s for setup plus transfer at 128 KiB/s, bounded even for
+// untrusted sizes. A shorter caller context still cancels the request.
+func transferTimeout(bytes int64) time.Duration {
+	seconds := min(max(bytes, 0)/(128<<10), 570)
+	return (30 + time.Duration(seconds)) * time.Second
+}
+
 // Download returns a bounded stream. The caller must close it.
 func (m *MediaClient) Download(ctx context.Context, mxcURI string, maxBytes int64) (io.ReadCloser, error) {
 	if m == nil || m.Client == nil {
@@ -213,9 +221,7 @@ func (m *MediaClient) download(ctx context.Context, path mautrix.PrefixableURLPa
 	client := m.httpClient()
 	// Redirects use presigned URLs. Cookies and credentials must stay on the homeserver.
 	client.Jar = nil
-	if client.Timeout <= 0 || client.Timeout > 30*time.Second {
-		client.Timeout = 30 * time.Second
-	}
+	client.Timeout = transferTimeout(maxBytes)
 	originTransport := client.Transport
 	if originTransport == nil {
 		originTransport = http.DefaultTransport
@@ -225,6 +231,12 @@ func (m *MediaClient) download(ctx context.Context, path mautrix.PrefixableURLPa
 		externalTransport = netpolicy.NewTransport()
 	}
 	client.Transport = mediaTransport{origin: request.URL, trusted: originTransport, public: externalTransport}
+	// The policy transport validates and pins DNS at dial time. Running
+	// a second resolver before it could bypass the configured resolver.
+	validate := m.ValidateURL
+	if _, pinned := externalTransport.(*netpolicy.Transport); !pinned && validate == nil {
+		validate = netpolicy.ValidateURL
+	}
 	redirected := false
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		redirected = true
@@ -239,12 +251,12 @@ func (m *MediaClient) download(ctx context.Context, path mautrix.PrefixableURLPa
 		if next.URL.User != nil || (next.URL.Scheme != "https" && next.URL.Scheme != "http") {
 			return errors.New("invalid Matrix media redirect URL")
 		}
-		if !sameOrigin(next.URL, previous.URL) {
+		if !sameOrigin(next.URL, request.URL) {
 			if err := netpolicy.ValidateHTTPURL(next.URL); err != nil {
 				return err
 			}
-			if m.ValidateURL != nil {
-				if err := m.ValidateURL(next.Context(), next.URL); err != nil {
+			if validate != nil {
+				if err := validate(next.Context(), next.URL); err != nil {
 					return fmt.Errorf("validate Matrix media redirect: %w", err)
 				}
 			}

@@ -530,14 +530,18 @@ func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (For
 		}
 		return FormatHelp(skills, workflows), nil
 	case "status":
-		status := StatusView{}
-		if e.runtime != nil {
-			status = e.runtime.Status(ctx)
-		}
+		// Matrix replies are visible to the whole room, including non-admins.
 		e.mu.Lock()
-		status.LastSyncAt = e.lastSync
+		slot := e.slots[key]
+		state := "Ready"
+		if slot != nil {
+			state = "Working"
+			if slot.ctx.Err() != nil {
+				state = "Stopping"
+			}
+		}
 		e.mu.Unlock()
-		return FormatStatus(status), nil
+		return FormattedMessage{Body: "AgeAge · " + state, HTML: "<strong>AgeAge</strong> · " + state}, nil
 	case "reload":
 		e.reloadMu.Lock()
 		defer e.reloadMu.Unlock()

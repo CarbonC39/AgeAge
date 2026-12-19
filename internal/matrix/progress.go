@@ -509,55 +509,49 @@ func (c *ProgressCard) renderLocked() FormattedMessage {
 		}
 	}
 
-	var rich, plain strings.Builder
-	plain.WriteString(summary)
-	rich.WriteString("<details><summary>")
-	rich.WriteString(html.EscapeString(summary))
-	rich.WriteString("</summary>")
-
-	if c.overflow > 0 {
-		fmt.Fprintf(&rich, "<p><em>(+%d earlier steps)</em></p>", c.overflow)
-		fmt.Fprintf(&plain, "\n(+%d earlier steps)", c.overflow)
+	if len(c.entries) == 0 && len(c.todos) == 0 {
+		return FormattedMessage{Body: summary, HTML: html.EscapeString(summary)}
 	}
-	if len(c.entries) > 0 {
-		rich.WriteString("<ul>")
-		for _, e := range c.entries {
-			fmt.Fprintf(&plain, "\n- %s [%s]", e.Label, e.Status)
-			if e.Detail != "" {
-				fmt.Fprintf(&plain, ": %s", e.Detail)
-			}
-			rich.WriteString("<li>")
-			if e.Label != "" {
-				rich.WriteString(html.EscapeString(e.Label))
-			}
-			if e.Status != "" {
-				rich.WriteString(" [")
-				rich.WriteString(html.EscapeString(e.Status))
-				rich.WriteString("]")
-			}
-			if e.Detail != "" {
-				rich.WriteString(": ")
-				rich.WriteString(html.EscapeString(e.Detail))
-			}
-			rich.WriteString("</li>")
-		}
-		rich.WriteString("</ul>")
-	}
+	var rich strings.Builder
+	fmt.Fprintf(&rich, "<details><summary>%s</summary>", html.EscapeString(summary))
 	if len(c.todos) > 0 {
-		plain.WriteString("\nTodos")
-		rich.WriteString("<p><strong>Todos</strong></p><ul>")
+		rich.WriteString("<p>")
 		for _, t := range c.todos {
-			fmt.Fprintf(&plain, "\n- [%s] %s", t.Status, t.Task)
-			fmt.Fprintf(&rich, "<li>[%s] %s</li>", html.EscapeString(t.Status), html.EscapeString(t.Task))
+			mark := "○"
+			switch t.Status {
+			case "completed", "done":
+				mark = "✓"
+			case "in_progress":
+				mark = "▶"
+			}
+			fmt.Fprintf(&rich, "%s %s<br/>", mark, html.EscapeString(t.Task))
 		}
-		rich.WriteString("</ul>")
+		rich.WriteString("</p>")
+	}
+	if c.overflow > 0 {
+		fmt.Fprintf(&rich, "<em>%d earlier steps</em><br/>", c.overflow)
+	}
+	for i := 0; i < len(c.entries); {
+		step := c.entries[i]
+		j := i + 1
+		for j < len(c.entries) && c.entries[j].Label == step.Label && c.entries[j].Status == step.Status && c.entries[j].Detail == step.Detail {
+			j++
+		}
+		fmt.Fprintf(&rich, "<code>%s</code>", html.EscapeString(step.Label))
+		if j-i > 1 {
+			fmt.Fprintf(&rich, " ×%d", j-i)
+		}
+		if step.Status != "" && step.Status != "done" && step.Status != "ok" {
+			fmt.Fprintf(&rich, " · <em>%s</em>", html.EscapeString(step.Status))
+		}
+		if step.Detail != "" {
+			fmt.Fprintf(&rich, " · %s", html.EscapeString(step.Detail))
+		}
+		rich.WriteString("<br/>")
+		i = j
 	}
 	rich.WriteString("</details>")
-
-	return FormattedMessage{
-		Body: plain.String(),
-		HTML: rich.String(),
-	}
+	return FormattedMessage{Body: summary, HTML: rich.String()}
 }
 
 func isCommandTool(label string) bool {

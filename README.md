@@ -92,7 +92,7 @@ network = "allow"
 | `!<skill>` / `!<workflow> [args]` | Invoke an installed skill or workflow |
 | `!!<text>` | Bypass trigger prefix / force-send message |
 | `!reload` | Validate and reload config and extensions (`admin_users` only) |
-| `!status` | Show cache hit ratio, prompt tokens, sync state, disk usage, and recent errors |
+| `!status` | Show activity in the current room or thread |
 
 ## CLI Commands
 

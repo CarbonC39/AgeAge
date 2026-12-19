@@ -35,16 +35,11 @@ func FormatApprovalCard(req ApprovalCardData) FormattedMessage {
 	var plain strings.Builder
 	var rich strings.Builder
 
-	fmt.Fprintf(&plain, "Approval required [#%s]\n", id)
-	fmt.Fprintf(&rich, "<strong>Approval required [#%s]</strong><br/>", html.EscapeString(id))
-
-	if req.Tool != "" {
-		fmt.Fprintf(&plain, "Tool: %s\n", req.Tool)
-		fmt.Fprintf(&rich, "Tool: <code>%s</code><br/>", html.EscapeString(req.Tool))
-	}
+	fmt.Fprintf(&plain, "Approve %s?  #%s\n", req.Tool, id)
+	fmt.Fprintf(&rich, "<strong>Approve %s?</strong> · <code>#%s</code><br/>", html.EscapeString(req.Tool), html.EscapeString(id))
 	if req.ActionSummary != "" {
-		fmt.Fprintf(&plain, "Action: %s\n", req.ActionSummary)
-		fmt.Fprintf(&rich, "Action: %s<br/>", html.EscapeString(req.ActionSummary))
+		fmt.Fprintf(&plain, "%s\n", req.ActionSummary)
+		fmt.Fprintf(&rich, "<pre><code>%s</code></pre>", html.EscapeString(req.ActionSummary))
 	}
 	if len(req.WritableMounts) > 0 {
 		mounts := strings.Join(req.WritableMounts, ", ")
@@ -56,16 +51,12 @@ func FormatApprovalCard(req ApprovalCardData) FormattedMessage {
 		fmt.Fprintf(&rich, "Overwrite size: %d bytes<br/>", req.OverwriteBytes)
 	}
 
-	plain.WriteString("React to this card with ✅ (allow once) or ❌ (deny).\n")
-	rich.WriteString("React to this card with ✅ (allow once) or ❌ (deny).<br/>")
+	plain.WriteString("✅ Allow once · ❌ Deny\nReply to card or include #ID: y / n")
+	rich.WriteString("<strong>✅ Allow once · ❌ Deny</strong><br/><em>Reply to card or include #ID</em> <code>y</code> / <code>n</code>")
 	if req.AllowAlways {
-		plain.WriteString("Reply to this card or include its #ID: y (allow once) | a (allow scope for session) | n (deny)")
-		rich.WriteString("Reply to this card or include its #ID: <code>y</code> allow once · <code>a</code> allow scope for session · <code>n</code> deny")
-	} else {
-		plain.WriteString("Reply to this card or include its #ID: y (allow once) | n (deny)")
-		rich.WriteString("Reply to this card or include its #ID: <code>y</code> allow once · <code>n</code> deny")
+		plain.WriteString(" · a (allow scope for session)")
+		rich.WriteString(" · <code>a</code> allow scope for session")
 	}
-
 	return FormattedMessage{
 		Body: plain.String(),
 		HTML: rich.String(),
@@ -98,38 +89,26 @@ func FormatAskUser(question string, options []string) FormattedMessage {
 
 // FormatHelp renders the Matrix command reference using the unified ! prefix.
 func FormatHelp(skills []string, workflows []string) FormattedMessage {
-	lines := []struct {
-		cmd  string
-		desc string
+	sections := []struct {
+		title    string
+		commands []string
 	}{
-		{"!help", "Show this command list"},
-		{"!stop", "Cancel the active run and revoke pending approvals"},
-		{"!session abort", "Alias for !stop"},
-		{"!sessions", "List sessions in this room or thread"},
-		{"!session [list|new|switch|remove]", "Manage sessions"},
-		{"!clear", "Clear active session history, open packs, and advance room watermark"},
-		{"!summarize", "Trigger context compaction summary"},
-		{"!undo", "Undo the last completed turn"},
-		{"!retry [text]", "Retry the last prompt (optionally with replacement text)"},
-		{"!cred list", "List configured credential names (never values)"},
-		{"!<skill>", "Invoke an installed skill"},
-		{"!<workflow> [args]", "Run a Starlark workflow"},
-		{"!!<text>", "Send literal text starting with ! as a normal prompt"},
-		{"!reload", "Reload config and extensions (admin only)"},
-		{"!status", "Show daemon health, cache ratio, sync state, and disk usage"},
+		{"Chat", []string{"!help", "!status", "!stop", "!retry [text]", "!undo", "!!literal"}},
+		{"Sessions", []string{"!sessions", "!session list|new|switch|remove|abort", "!clear", "!summarize"}},
+		{"Tools", []string{"!cred list", "!<skill>", "!<workflow> [args]", "!reload (admin)"}},
 	}
-
-	var plain strings.Builder
-	var rich strings.Builder
-
-	plain.WriteString("AgeAge commands:\n")
-	rich.WriteString("<strong>AgeAge commands</strong><ul>")
-	for _, item := range lines {
-		fmt.Fprintf(&plain, "%s - %s\n", item.cmd, item.desc)
-		fmt.Fprintf(&rich, "<li><code>%s</code> - %s</li>", html.EscapeString(item.cmd), html.EscapeString(item.desc))
+	var plain, rich strings.Builder
+	for _, section := range sections {
+		fmt.Fprintf(&plain, "%s · %s\n", section.title, strings.Join(section.commands, " · "))
+		fmt.Fprintf(&rich, "<p><strong>%s</strong><br/>", section.title)
+		for i, cmd := range section.commands {
+			if i > 0 {
+				rich.WriteString(" · ")
+			}
+			fmt.Fprintf(&rich, "<code>%s</code>", html.EscapeString(cmd))
+		}
+		rich.WriteString("</p>")
 	}
-	rich.WriteString("</ul>")
-
 	if len(skills) > 0 {
 		plain.WriteString("Skills: " + strings.Join(skills, ", ") + "\n")
 		rich.WriteString("<p><strong>Skills:</strong> " + html.EscapeString(strings.Join(skills, ", ")) + "</p>")
@@ -138,99 +117,6 @@ func FormatHelp(skills []string, workflows []string) FormattedMessage {
 		plain.WriteString("Workflows: " + strings.Join(workflows, ", ") + "\n")
 		rich.WriteString("<p><strong>Workflows:</strong> " + html.EscapeString(strings.Join(workflows, ", ")) + "</p>")
 	}
-
-	return FormattedMessage{
-		Body: strings.TrimRight(plain.String(), "\n"),
-		HTML: rich.String(),
-	}
-}
-
-// MCPHealthView summarizes one MCP server's runtime health.
-type MCPHealthView struct {
-	Server    string
-	State     string
-	LastError string
-}
-
-// StatusView holds redacted telemetry rendered by FormatStatus.
-type StatusView struct {
-	Model            string
-	ConfigVersion    int
-	RestartRequired  bool
-	LastSyncAt       time.Time
-	PendingEvents    int
-	BacklogEvents    int
-	CacheHitRatio    float64
-	LastPromptTokens int
-	DBBytes          int64
-	StagedBytes      int64
-	StagedQuotaBytes int64
-	ActivePacks      []string
-	MCPHealth        []MCPHealthView
-	RecentError      string
-}
-
-// FormatStatus renders the !status summary message.
-func FormatStatus(s StatusView) FormattedMessage {
-	lastSync := "never"
-	if !s.LastSyncAt.IsZero() {
-		lastSync = s.LastSyncAt.UTC().Format(time.RFC3339)
-	}
-	packs := "none"
-	if len(s.ActivePacks) > 0 {
-		packs = strings.Join(s.ActivePacks, ", ")
-	}
-	cfgLine := fmt.Sprintf("v%d", s.ConfigVersion)
-	if s.RestartRequired {
-		cfgLine += " (restart required)"
-	}
-
-	rows := []struct {
-		k string
-		v string
-	}{
-		{"Model", s.Model},
-		{"Config", cfgLine},
-		{"Last sync", lastSync},
-		{"Pending / backlog", fmt.Sprintf("%d / %d", s.PendingEvents, s.BacklogEvents)},
-		{"Cache hit ratio", fmt.Sprintf("%.1f%%", s.CacheHitRatio*100)},
-		{"Last prompt tokens", fmt.Sprintf("%d", s.LastPromptTokens)},
-		{"Disk usage", fmt.Sprintf("db=%s, staged=%s / %s", formatBytes(s.DBBytes), formatBytes(s.StagedBytes), formatBytes(s.StagedQuotaBytes))},
-		{"Active packs", packs},
-	}
-
-	var plain strings.Builder
-	var rich strings.Builder
-
-	plain.WriteString("AgeAge status:\n")
-	rich.WriteString("<strong>AgeAge status</strong><ul>")
-	for _, r := range rows {
-		fmt.Fprintf(&plain, "- %s: %s\n", r.k, r.v)
-		fmt.Fprintf(&rich, "<li><strong>%s:</strong> %s</li>", html.EscapeString(r.k), html.EscapeString(r.v))
-	}
-
-	if len(s.MCPHealth) == 0 {
-		plain.WriteString("- MCP: none\n")
-		rich.WriteString("<li><strong>MCP:</strong> none</li>")
-	} else {
-		var parts []string
-		for _, m := range s.MCPHealth {
-			entry := fmt.Sprintf("%s=%s", m.Server, m.State)
-			if m.LastError != "" {
-				entry += fmt.Sprintf(" (%s)", m.LastError)
-			}
-			parts = append(parts, entry)
-		}
-		joined := strings.Join(parts, "; ")
-		fmt.Fprintf(&plain, "- MCP: %s\n", joined)
-		fmt.Fprintf(&rich, "<li><strong>MCP:</strong> %s</li>", html.EscapeString(joined))
-	}
-
-	if s.RecentError != "" {
-		fmt.Fprintf(&plain, "- Recent error: %s\n", s.RecentError)
-		fmt.Fprintf(&rich, "<li><strong>Recent error:</strong> %s</li>", html.EscapeString(s.RecentError))
-	}
-	rich.WriteString("</ul>")
 
 	return FormattedMessage{
 		Body: strings.TrimRight(plain.String(), "\n"),
@@ -265,7 +151,7 @@ func FormatSessions(entries []SessionView) FormattedMessage {
 		marker := " "
 		badge := ""
 		if e.IsActive {
-			marker = "*"
+			marker = "●"
 			badge = " (active)"
 		}
 		name := e.DisplayName
@@ -274,10 +160,10 @@ func FormatSessions(entries []SessionView) FormattedMessage {
 		}
 		ts := ""
 		if !e.UpdatedAt.IsZero() {
-			ts = ", updated " + e.UpdatedAt.UTC().Format(time.RFC3339)
+			ts = " · " + e.UpdatedAt.UTC().Format("Jan 2 15:04 UTC")
 		}
-		fmt.Fprintf(&plain, "%s %s [%s]%s - %d messages%s\n", marker, name, e.ID, badge, e.Messages, ts)
-		fmt.Fprintf(&rich, "<li><code>%s</code> %s%s - %d messages%s</li>",
+		fmt.Fprintf(&plain, "%s %s [%s]%s · %d messages%s\n", marker, name, e.ID, badge, e.Messages, ts)
+		fmt.Fprintf(&rich, "<li><code>%s</code> %s%s · %d messages%s</li>",
 			html.EscapeString(e.ID),
 			html.EscapeString(name),
 			html.EscapeString(badge),
@@ -366,25 +252,4 @@ func FormatCronDelivery(jobName, summary string, errText string) FormattedMessag
 	rich := fmt.Sprintf("<strong>Cron job [<code>%s</code>]:</strong> %s",
 		html.EscapeString(jobName), html.EscapeString(summary))
 	return FormattedMessage{Body: plain, HTML: rich}
-}
-
-func formatBytes(n int64) string {
-	if n < 0 {
-		n = 0
-	}
-	const (
-		kb = 1024
-		mb = 1024 * kb
-		gb = 1024 * mb
-	)
-	switch {
-	case n >= gb:
-		return fmt.Sprintf("%.1f GiB", float64(n)/float64(gb))
-	case n >= mb:
-		return fmt.Sprintf("%.1f MiB", float64(n)/float64(mb))
-	case n >= kb:
-		return fmt.Sprintf("%.1f KiB", float64(n)/float64(kb))
-	default:
-		return fmt.Sprintf("%d B", n)
-	}
 }

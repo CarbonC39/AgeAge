@@ -188,8 +188,8 @@ func (e *Engine) runTurn(slot *runSlot, job turnJob) {
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
+	stopReaction()
 	card.Finish(cleanup, summary)
-	stopReaction(cleanup)
 	if ctx.Err() != nil {
 		return
 	}
@@ -277,6 +277,8 @@ func (e *Engine) stageInput(ctx context.Context, input *TurnInput, session store
 	if available <= 0 {
 		available = 40 << 20
 	}
+	skipped := 0
+	var lastLimit error
 	seen := make(map[string]bool)
 	for _, attachment := range attachments {
 		if seen[attachment.EventID] {
@@ -303,29 +305,44 @@ func (e *Engine) stageInput(ctx context.Context, input *TurnInput, session store
 		}
 		attachment = *current
 		maxBytes := min(limit, available)
-		if attachment.Size > maxBytes {
-			return release, ErrDownloadTooLarge
-		}
-		if err := e.checkRoom(ctx, input.RoomID); err != nil {
-			return release, err
-		}
-		if e.media == nil {
-			return release, errors.New("Matrix media client is unavailable")
-		}
-		stream, err := e.media.Download(ctx, attachment.MXCURI, maxBytes)
+		file, err := e.stageAttachment(ctx, input.RoomID, session.ID, attachment, maxBytes)
 		if err != nil {
-			return release, err
-		}
-		file, err := e.db.StagePinned(ctx, session.ID, "upload", attachment.Filename, attachment.MIME, stream, maxBytes)
-		closeErr := stream.Close()
-		if err := errors.Join(err, closeErr); err != nil {
+			if errors.Is(err, ErrDownloadTooLarge) || errors.Is(err, store.ErrStagedTooLarge) || errors.Is(err, store.ErrStagedQuota) {
+				skipped++
+				lastLimit = err
+				continue
+			}
 			return release, err
 		}
 		refs = append(refs, file.Ref)
 		input.Attachments = append(input.Attachments, file)
 		available -= file.Bytes
 	}
+	if skipped > 0 {
+		if input.Text == "" && len(input.Attachments) == 0 && input.Skill == "" && input.Workflow == "" && input.Args == "" {
+			return release, lastLimit
+		}
+		e.reply(ctx, *input, "attachment-limit", FormattedMessage{Body: fmt.Sprintf("Skipped %d attachment(s) due to size or storage limits.", skipped)})
+	}
 	return release, nil
+}
+
+func (e *Engine) stageAttachment(ctx context.Context, room, session string, a Attachment, maxBytes int64) (store.StagedFile, error) {
+	if maxBytes <= 0 || a.Size > maxBytes {
+		return store.StagedFile{}, ErrDownloadTooLarge
+	}
+	if err := e.checkRoom(ctx, room); err != nil {
+		return store.StagedFile{}, err
+	}
+	if e.media == nil {
+		return store.StagedFile{}, errors.New("Matrix media client is unavailable")
+	}
+	stream, err := e.media.Download(ctx, a.MXCURI, maxBytes)
+	if err != nil {
+		return store.StagedFile{}, err
+	}
+	defer stream.Close()
+	return e.db.StagePinned(ctx, session, "upload", a.Filename, a.MIME, stream, maxBytes)
 }
 
 func (e *Engine) progressCard(ctx context.Context, input TurnInput) *ProgressCard {
@@ -345,38 +362,46 @@ func (e *Engine) progressCard(ctx context.Context, input TurnInput) *ProgressCar
 	})
 }
 
-func (e *Engine) pendingReaction(ctx context.Context, input TurnInput) func(context.Context) {
-	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	result := make(chan string, 1)
+// The sender owns the event ID until redaction, even if progress cleanup
+// or the turn finishes before the homeserver acknowledges the reaction.
+func (e *Engine) pendingReaction(ctx context.Context, input TurnInput) func() {
+	finished := make(chan struct{})
+	e.workers.Add(1)
 	go func() {
-		if ctx.Err() != nil {
-			result <- ""
+		defer e.workers.Done()
+		select {
+		case <-finished:
 			return
+		case <-ctx.Done():
+			return
+		default:
 		}
 		content := event.ReactionEventContent{RelatesTo: event.RelatesTo{
 			Type: event.RelAnnotation, EventID: id.EventID(input.EventID), Key: "⏳",
 		}}
-		eventID, err := e.send(startCtx, input.RoomID, event.EventReaction,
-			transactionID(input.RoomID, input.EventID, "pending"), content)
-		if err != nil && startCtx.Err() == nil {
+		base := context.WithoutCancel(ctx)
+		sendCtx, cancelSend := context.WithTimeout(base, cleanupTimeout)
+		eventID, err := e.send(sendCtx, input.RoomID, event.EventReaction, transactionID(input.RoomID, input.EventID, "pending"), content)
+		cancelSend()
+		if err != nil {
 			e.logger.Debug("Matrix pending reaction failed", "room_id", input.RoomID, "error", err)
+			return
 		}
-		result <- eventID
-	}()
-	return func(cleanup context.Context) {
-		defer cancel()
 		select {
-		case eventID := <-result:
-			if eventID != "" && e.checkRoom(cleanup, input.RoomID) == nil {
-				_, err := e.transport.RedactEvent(cleanup, id.RoomID(input.RoomID), id.EventID(eventID),
-					mautrix.ReqRedact{TxnID: transactionID(input.RoomID, input.EventID, "pending-clear")})
-				if err != nil {
-					e.logger.Debug("Matrix reaction cleanup failed", "room_id", input.RoomID, "error", err)
-				}
-			}
-		case <-cleanup.Done():
+		case <-finished:
+		case <-ctx.Done():
 		}
-	}
+		cleanup, cancel := context.WithTimeout(base, cleanupTimeout)
+		defer cancel()
+		if e.checkRoom(cleanup, input.RoomID) != nil {
+			return
+		}
+		_, err = e.transport.RedactEvent(cleanup, id.RoomID(input.RoomID), id.EventID(eventID), mautrix.ReqRedact{TxnID: transactionID(input.RoomID, input.EventID, "pending-clear")})
+		if err != nil {
+			e.logger.Warn("Matrix reaction cleanup failed", "room_id", input.RoomID, "event_id", eventID, "error", err)
+		}
+	}()
+	return func() { close(finished) }
 }
 
 func (e *Engine) startTyping(roomID string) func() {

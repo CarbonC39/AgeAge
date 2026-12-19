@@ -6,8 +6,6 @@ import (
 	"os"
 	"slices"
 	"time"
-
-	"ageage/internal/matrix"
 )
 
 type StatusResult struct {
@@ -179,24 +177,4 @@ func (h controlHandler) Status(ctx context.Context) (any, error) {
 		}
 	}
 	return status, nil
-}
-
-func (cb matrixCallbacks) Status(ctx context.Context) matrix.StatusView {
-	value, err := (controlHandler{cb.application}).Status(ctx)
-	if err != nil {
-		return matrix.StatusView{RecentError: cb.secrets.scrub(err.Error())}
-	}
-	status := value.(StatusResult)
-	view := matrix.StatusView{Model: status.LLM.Model, ConfigVersion: int(status.Config.Version),
-		RestartRequired: status.Config.RestartRequired, PendingEvents: status.Runtime.PendingEvents,
-		BacklogEvents: status.Runtime.BacklogEvents, CacheHitRatio: status.LLM.CacheHitRatio,
-		LastPromptTokens: status.LLM.LastPromptTokens, DBBytes: status.Storage.DBBytes, StagedBytes: status.Storage.StagedBytes,
-		StagedQuotaBytes: status.Storage.StagedQuotaBytes, ActivePacks: status.Runtime.ActivePacks}
-	if status.RecentError != nil {
-		view.RecentError = status.RecentError.Message
-	}
-	for _, entry := range status.MCP {
-		view.MCPHealth = append(view.MCPHealth, matrix.MCPHealthView{Server: entry.Server, State: entry.State, LastError: entry.LastError})
-	}
-	return view
 }

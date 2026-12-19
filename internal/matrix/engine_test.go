@@ -43,15 +43,16 @@ type testSend struct {
 }
 
 type testTransport struct {
-	response *mautrix.RespSync
-	pending  *mautrix.RespSync
-	since    string
-	sends    chan testSend
-	events   map[id.EventID]*event.Event
-	joins    []id.RoomID
-	leaves   []id.RoomID
-	removed  chan id.EventID
-	typing   chan bool
+	reactionAck <-chan struct{}
+	response    *mautrix.RespSync
+	pending     *mautrix.RespSync
+	since       string
+	sends       chan testSend
+	events      map[id.EventID]*event.Event
+	joins       []id.RoomID
+	leaves      []id.RoomID
+	removed     chan id.EventID
+	typing      chan bool
 }
 
 func (m *testTransport) FullSyncRequest(_ context.Context, req mautrix.ReqSync) (*mautrix.RespSync, error) {
@@ -75,6 +76,9 @@ func (m *testTransport) GetEvent(_ context.Context, _ id.RoomID, eventID id.Even
 func (m *testTransport) SendMessageEvent(_ context.Context, _ id.RoomID, typ event.Type, payload any, extras ...mautrix.ReqSendEvent) (*mautrix.RespSendEvent, error) {
 	m.sends <- testSend{typ, payload, extras[0].TransactionID}
 	if typ == event.EventReaction {
+		if m.reactionAck != nil {
+			<-m.reactionAck
+		}
 		return &mautrix.RespSendEvent{EventID: "$reaction"}, nil
 	}
 	return &mautrix.RespSendEvent{EventID: "$reply"}, nil
@@ -120,7 +124,7 @@ func (r *testRuntime) Reload(context.Context) ReloadView {
 	}
 	return ReloadView{Success: true}
 }
-func (r *testRuntime) Status(context.Context) StatusView { return StatusView{} }
+
 func (r *testRuntime) SkillAndWorkflowNames() ([]string, []string) {
 	return []string{"Research"}, []string{"Daily"}
 }
@@ -1212,5 +1216,63 @@ func TestExpiredAnswerGetsFeedback(t *testing.T) {
 	r.e.startAnswer(scope{room: testRoom}, turnJob{input: TurnInput{RoomID: testRoom, SessionID: session.ID, SenderID: testUser, EventID: "$expired"}})
 	if got := waitMessage(t, r)["body"].(string); !strings.Contains(got, "no longer active") {
 		t.Fatalf("expired answer = %q", got)
+	}
+}
+
+func TestLateReactionAckStillRedacted(t *testing.T) {
+	r := newRig(t, nil)
+	r.sync(t, 2)
+	ack := make(chan struct{})
+	r.tr.reactionAck = ack
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finish := r.e.pendingReaction(ctx, TurnInput{RoomID: testRoom, EventID: "$late"})
+	receive(t, r.tr.sends)
+	finish()
+	cancel()
+	close(ack)
+	if got := receive(t, r.tr.removed); got != "$reaction" {
+		t.Fatalf("redacted %s", got)
+	}
+}
+
+func TestStatusOnlyReportsCurrentThread(t *testing.T) {
+	r := newRig(t, nil)
+	r.sync(t, 2)
+	r.sync(t, 2, textEvent(t, "$status", testUser, "!status"))
+	msg := waitMessage(t, r)
+	if msg["body"] != "AgeAge · Ready" || msg["formatted_body"] != "<strong>AgeAge</strong> · Ready" {
+		t.Fatalf("unexpected room status: %v", msg)
+	}
+}
+
+func TestAttachmentLimitKeepsTextAndOtherFiles(t *testing.T) {
+	media, downloads := testAttachmentMedia(t)
+	r := newRig(t, func(o *EngineOptions) { o.Media = media; o.Multimodal.MaxTurnAttachmentBytes = 5 })
+	r.sync(t, 2)
+	oversized := jsonEvent(t, eventJSON("$huge", testUser, "m.room.message", `{"msgtype":"m.file","body":"large","url":"mxc://example.org/sample","info":{"size":900}}`))
+	r.sync(t, 2, textEvent(t, "$ask", testUser, "read"), oversized, fileEvent(t, "$small", testUser), fileEvent(t, "$extra", testUser))
+	if got := waitMessage(t, r)["body"].(string); !strings.Contains(got, "Skipped 2") {
+		t.Fatalf("warning = %q", got)
+	}
+	turn := receive(t, r.rt.turns)
+	if turn.Text != "read" || len(turn.Attachments) != 1 || downloads.Load() != 1 {
+		t.Fatalf("turn = %+v, downloads = %d", turn, downloads.Load())
+	}
+}
+
+func TestMediaTransferBudgetAndDefaultRedirectCheck(t *testing.T) {
+	if transferTimeout(10<<20) <= 30*time.Second || transferTimeout(1<<62) != 10*time.Minute {
+		t.Fatal("unexpected media timeout")
+	}
+	media := mediaForTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Hostname() == "127.0.0.1" {
+			t.Fatal("private redirect reached transport")
+		}
+		http.Redirect(w, r, "http://127.0.0.1/private", http.StatusFound)
+	})
+	media.externalTransport = media.Client.Client.Transport
+	if _, err := media.Download(t.Context(), "mxc://example.org/sample", 100); err == nil || !strings.Contains(err.Error(), "validate Matrix media redirect") {
+		t.Fatalf("redirect error = %v", err)
 	}
 }

@@ -149,25 +149,7 @@ func TestFormatHelpUsesOnlyBangCommands(t *testing.T) {
 	}
 }
 
-func TestFormatStatusSessionsReloadCron(t *testing.T) {
-	status := FormatStatus(StatusView{
-		Model:            "qwen4-35b",
-		ConfigVersion:    3,
-		RestartRequired:  true,
-		LastSyncAt:       time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
-		CacheHitRatio:    0.875,
-		LastPromptTokens: 12000,
-		DBBytes:          2048,
-		StagedBytes:      2 * 1024 * 1024,
-		StagedQuotaBytes: 100 * 1024 * 1024,
-		ActivePacks:      []string{"fs", "bash"},
-		MCPHealth:        []MCPHealthView{{Server: "gh", State: "idle"}},
-		RecentError:      "timeout <upstream>",
-	})
-	if !strings.Contains(status.Body, "87.5%") || !strings.Contains(status.HTML, "&lt;upstream&gt;") {
-		t.Fatalf("unexpected status formatting: %+v", status)
-	}
-
+func TestFormatSessionsReloadCron(t *testing.T) {
 	sess := FormatSessions([]SessionView{{ID: "s1", DisplayName: "main", IsActive: true, Messages: 5}})
 	if !strings.Contains(sess.Body, "main [s1] (active)") {
 		t.Fatalf("unexpected sessions: %+v", sess)
@@ -266,7 +248,7 @@ func TestProgressCardDetailsEscapingCapAndTerminalLock(t *testing.T) {
 		}
 	}
 	last := edits[len(edits)-1]
-	if !strings.HasPrefix(last.Body, "Completed <ok>") || !strings.Contains(last.Body, "[in_progress] <b>verify</b>") || !strings.Contains(last.Body, "token=[redacted]") {
+	if !strings.HasPrefix(last.Body, "Completed <ok>") || strings.Contains(last.Body, "token=") || !strings.Contains(last.HTML, "token=[redacted]") || !strings.Contains(last.HTML, "&lt;b&gt;verify&lt;/b&gt;") {
 		t.Fatalf("unexpected fallback body: %q", last.Body)
 	}
 	if !strings.HasPrefix(last.HTML, "<details><summary>Completed &lt;ok&gt;</summary>") {
@@ -278,7 +260,7 @@ func TestProgressCardDetailsEscapingCapAndTerminalLock(t *testing.T) {
 	if strings.Contains(last.HTML, "SECRET123") || strings.Contains(last.HTML, "abc123") || strings.Contains(last.HTML, "rm -rf") {
 		t.Fatalf("secrets or raw bash command leaked: %s", last.HTML)
 	}
-	if !strings.Contains(last.HTML, "(+5 earlier steps)") {
+	if !strings.Contains(last.HTML, "5 earlier steps") {
 		t.Fatalf("expected overflow indicator for 15 entries capped at 10: %s", last.HTML)
 	}
 }

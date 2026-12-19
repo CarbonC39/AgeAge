@@ -52,7 +52,7 @@ type RuntimeCallbacks interface {
 	RetrySession(ctx context.Context, input TurnInput, modifier string) (TurnOutput, error)
 	ListCredentials() []string
 	Reload(context.Context) ReloadView
-	Status(context.Context) StatusView
+
 	SkillAndWorkflowNames() (skills, workflows []string)
 }
 
@@ -169,6 +169,10 @@ func NewEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		if client, ok := opts.Transport.(*mautrix.Client); ok {
 			opts.Media = &MediaClient{Client: client, ValidateURL: opts.ValidateURL}
 		}
+	}
+	if opts.Media != nil && opts.Media.ValidateURL == nil && opts.ValidateURL != nil {
+		// Keep the engine hook local to this engine when a media client is shared.
+		opts.Media = &MediaClient{Client: opts.Media.Client, externalTransport: opts.Media.externalTransport, ValidateURL: opts.ValidateURL}
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()

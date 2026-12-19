@@ -7,8 +7,8 @@ Workflows live in `$DATA/ext/workflows/<name>.star` and run deterministically in
 - `llm(prompt, tier="base", json=False)`: single-shot completion. When `json=True`, returns parsed JSON data.
 - `notify(text)`: send a concise status or delivery message to the current room/thread (or stdout in CLI mode).
 - `pmap(items, fn, concurrency=4)`: bounded parallel map. Each worker runs in an independent Starlark thread with frozen inputs, no nested `pmap`, and shared parent run budgets.
-- `attempt(fn, *args, **kwargs)`: call `fn` and capture failure, returning `struct(ok=bool, value=..., error=str_or_None)`.
-- `retry(fn, times=3, backoff=2.0, allow_non_idempotent=False)`: retry transient failures only for idempotent operations.
+- `attempt(fn, *args, **kwargs)`: call `fn` and capture failure, returning `struct(ok=bool, value=..., error=str_or_None, category=str_or_None, retryable=bool_or_None)`. The last two fields are `None` when no classified failure occurred.
+- `retry(fn, times=3, backoff=2.0, allow_non_idempotent=False)`: retry idempotent operations. Explicitly non-retryable failures stop immediately. Unclassified failures use the configured attempt limit.
 - `json`: preloaded module (`json.encode(x)`, `json.decode(s)`).
 
 ## Forbidden Syntax

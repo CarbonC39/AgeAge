@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ageage/internal/policy"
+
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkjson"
 	"go.starlark.net/starlarkstruct"
@@ -282,14 +284,33 @@ func attempt(t *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwarg
 	if state.stepLimited {
 		return nil, err
 	}
-	var message starlark.Value = starlark.None
+	var message, category, retryable starlark.Value = starlark.None, starlark.None, starlark.None
 	if err != nil {
 		value = starlark.None
 		message = starlark.String(err.Error())
+		if failure, ok := classifiedFailure(err); ok {
+			category = starlark.String(failure.Category)
+			retryable = starlark.Bool(failure.Retryable)
+		}
 	}
 	return starlarkstruct.FromStringDict(starlark.String("result"), starlark.StringDict{
 		"ok": starlark.Bool(err == nil), "value": value, "error": message,
+		"category": category, "retryable": retryable,
 	}), nil
+}
+
+// Starlark wraps host errors in EvalError. Keep unclassified errors distinct
+// from a host explicitly saying that a retry is unsafe.
+func classifiedFailure(err error) (policy.ErrorEnvelope, bool) {
+	var pointer *policy.ErrorEnvelope
+	if errors.As(err, &pointer) && pointer != nil {
+		return *pointer, true
+	}
+	var value policy.ErrorEnvelope
+	if errors.As(err, &value) {
+		return value, true
+	}
+	return policy.ErrorEnvelope{}, false
 }
 
 var errNonIdempotent = errors.New("retry requires idempotent operations; set allow_non_idempotent=True to opt in")
@@ -330,6 +351,9 @@ func retry(t *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs 
 		value, err = starlark.Call(t, fn, arguments, forwarded)
 		if err == nil || state.stepLimited || errors.Is(err, errNonIdempotent) {
 			return value, err
+		}
+		if failure, ok := classifiedFailure(err); ok && !failure.Retryable {
+			return nil, err
 		}
 		if i+1 == times {
 			break

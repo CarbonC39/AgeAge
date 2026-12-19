@@ -46,7 +46,7 @@ func appendContent(previous *Message, next Message) {
 	previous.Content = ""
 }
 
-// SanitizeForGemini normalizes system and user turns and repairs tool IDs on a deep copy.
+// SanitizeForGemini merges adjacent turns and repairs tool exchanges on a deep copy.
 func SanitizeForGemini(msgs []Message) []Message {
 	result := make([]Message, 0, len(msgs))
 	var system *Message
@@ -60,22 +60,24 @@ func SanitizeForGemini(msgs []Message) []Message {
 			}
 			continue
 		}
-		if len(result) > 0 && msg.Role == "user" && result[len(result)-1].Role == "user" {
+		if len(result) > 0 && (msg.Role == "user" || msg.Role == "assistant") && result[len(result)-1].Role == msg.Role {
 			previous := &result[len(result)-1]
 			appendContent(previous, msg)
+			previous.ToolCalls = append(previous.ToolCalls, msg.ToolCalls...)
 			previous.ResourceInput = previous.ResourceInput && msg.ResourceInput
 			continue
 		}
 		result = append(result, msg)
 	}
-	normalizeToolIDs(result)
+	result = normalizeToolIDs(result)
 	if system != nil {
 		result = slices.Insert(result, 0, *system)
 	}
 	return result
 }
 
-func normalizeToolIDs(msgs []Message) {
+func normalizeToolIDs(msgs []Message) []Message {
+	result := make([]Message, 0, len(msgs))
 	taken := make(map[string]bool)
 	for _, msg := range msgs {
 		taken[msg.ToolCallID] = true
@@ -86,6 +88,10 @@ func normalizeToolIDs(msgs []Message) {
 	used := make(map[string]bool)
 	nextID := 0
 	for i := 0; i < len(msgs); i++ {
+		if msgs[i].Role == "tool" {
+			continue
+		}
+		result = append(result, msgs[i])
 		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
 			continue
 		}
@@ -110,12 +116,19 @@ func normalizeToolIDs(msgs []Message) {
 			}
 			used[id] = true
 			calls[j].ID = id
-			if reply >= 0 {
-				replies[reply].ToolCallID = id
+			if calls[j].Function.Arguments == "" {
+				calls[j].Function.Arguments = "{}"
 			}
+			message := Message{Role: "tool", Content: "Tool result unavailable."}
+			if reply >= 0 {
+				message = replies[reply]
+			}
+			message.ToolCallID = id
+			result = append(result, message)
 		}
 		i = end - 1
 	}
+	return result
 }
 
 // Match explicit IDs across out-of-order results before pairing unmatched entries.
@@ -136,9 +149,24 @@ func matchReplies(calls []ToolCall, replies []Message) []int {
 			available[call.ID] = candidates[1:]
 		}
 	}
+	// Prefer anonymous replies for known calls. Replies with explicit IDs
+	// that match no known call may only fill an anonymous call.
+	anonymous := make([]int, 0, len(replies))
+	for i, reply := range replies {
+		if reply.ToolCallID == "" {
+			anonymous = append(anonymous, i)
+		}
+	}
+	for i, call := range calls {
+		if matches[i] == -1 && call.ID != "" && len(anonymous) > 0 {
+			reply := anonymous[0]
+			matches[i], used[reply] = reply, true
+			anonymous = anonymous[1:]
+		}
+	}
 	next := 0
-	for i := range matches {
-		if matches[i] >= 0 {
+	for i, call := range calls {
+		if call.ID != "" || matches[i] >= 0 {
 			continue
 		}
 		for next < len(used) && used[next] {

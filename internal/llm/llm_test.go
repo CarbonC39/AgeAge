@@ -74,7 +74,7 @@ func TestSanitizeForGemini(t *testing.T) {
 		t.Fatal("thought signature changed")
 	}
 	seen := make(map[string]bool)
-	for i, replyIndex := range []int{4, 5, 3, 6} {
+	for i, replyIndex := range []int{3, 4, 5, 6} {
 		id := calls[i].ID
 		if id == "" || seen[id] || got[replyIndex].ToolCallID != id {
 			t.Errorf("call and reply IDs differ or duplicate: call %q, reply %q", id, got[replyIndex].ToolCallID)
@@ -245,5 +245,49 @@ func TestEstimateTokens(t *testing.T) {
 	image := []Message{{Role: "user", Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURLPart{URL: "data:image/png;base64,AAAA"}}}}}
 	if EstimateTokens(ascii, nil) >= EstimateTokens(wide, nil) || EstimateTokens(wide, nil) >= EstimateTokens(image, nil) {
 		t.Fatal("expected ASCII, multibyte text, and images to have increasing token estimates")
+	}
+}
+
+func TestGeminiRepairsIncompleteToolTurn(t *testing.T) {
+	got := SanitizeForGemini([]Message{
+		{Role: "tool", ToolCallID: "orphan", Content: "discard"},
+		{Role: "assistant", Content: "First"},
+		{Role: "assistant", Content: "Second", ToolCalls: []ToolCall{{ID: "one"}, {ID: "two"}}},
+		{Role: "tool", ToolCallID: "two", Content: "second result"},
+		{Role: "tool", ToolCallID: "unmatched", Content: "also discard"},
+	})
+	if len(got) != 3 || got[0].Content != "First\n\nSecond" || got[0].ToolCalls[0].Function.Arguments != "{}" ||
+		got[1].ToolCallID != "one" || got[1].Content == "" || got[2].Content != "second result" {
+		t.Fatalf("sanitized messages: %+v", got)
+	}
+}
+
+func TestRepairSingleLineFenceAndReportSyntax(t *testing.T) {
+	got, err := ParseArgs("```json{\"a\":1,}```")
+	if err != nil || string(got) != `{"a":1}` {
+		t.Fatalf("args=%s error=%v", got, err)
+	}
+	_, err = ParseArgs(`{"a":?}`)
+	if err == nil || !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestHTTPErrorExcerptAndTruncatedThought(t *testing.T) {
+	client, err := NewClient(Config{Provider: ProviderOpenAI, Model: "model", HTTPClient: &http.Client{
+		Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader("invalid tool schema"))}, nil
+		}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Complete(t.Context(), ChatRequest{})
+	if err == nil || !strings.Contains(err.Error(), "invalid tool schema") {
+		t.Fatalf("error=%v", err)
+	}
+	response, err := client.finish(ChatRequest{}, ChatResponse{Choices: []ChatChoice{{FinishReason: "length", Message: Message{Content: "<think>truncated"}}}})
+	if err != nil || !response.Truncated || response.Message.Content != "" {
+		t.Fatalf("response=%+v error=%v", response, err)
 	}
 }

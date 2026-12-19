@@ -202,10 +202,15 @@ func NewClient(cfg Config) (*Client, error) {
 
 type HTTPError struct {
 	StatusCode int
+	Body       string
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("LLM request failed with HTTP status %d", e.StatusCode)
+	message := fmt.Sprintf("LLM request failed with HTTP status %d", e.StatusCode)
+	if e.Body != "" {
+		message += ": " + e.Body
+	}
+	return message
 }
 
 // Complete requests a full response before exposing any tool calls.
@@ -235,7 +240,10 @@ func (c *Client) Complete(ctx context.Context, req ChatRequest) (*Response, erro
 		if !retry || attempt >= c.config.MaxAttempts {
 			return nil, err
 		}
-		delay := max(backoff/2+time.Duration(rand.Int64N(int64(backoff))), retryAfter)
+		if deadline, ok := ctx.Deadline(); ok && retryAfter > time.Until(deadline) {
+			return nil, errors.Join(err, context.DeadlineExceeded)
+		}
+		delay := max(backoff/2+time.Duration(rand.Int64N(int64(backoff))), min(retryAfter, 60*time.Second))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -265,7 +273,13 @@ func (c *Client) completeOnce(ctx context.Context, body []byte) (ChatResponse, b
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		status := response.StatusCode
 		retry := status == http.StatusTooManyRequests || status >= 500 && status < 600
-		return result, retry, parseRetryAfter(response.Header.Get("Retry-After"), time.Now()), &HTTPError{StatusCode: status}
+		data, _ := io.ReadAll(io.LimitReader(response.Body, 4<<10))
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 16<<10))
+		excerpt := strings.Join(strings.Fields(string(data)), " ")
+		if c.config.APIKey != "" {
+			excerpt = strings.ReplaceAll(excerpt, c.config.APIKey, "[redacted]")
+		}
+		return result, retry, parseRetryAfter(response.Header.Get("Retry-After"), time.Now()), &HTTPError{StatusCode: status, Body: excerpt}
 	}
 	const maxResponseBytes = 32 << 20
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
@@ -334,6 +348,7 @@ func stripLeadingThought(content string) string {
 					stripped = true
 					break
 				}
+				return ""
 			}
 		}
 		if !stripped {

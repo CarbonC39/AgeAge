@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"strings"
+
+	"modernc.org/sqlite"
 )
 
 type RoomLogEvent struct {
@@ -176,29 +179,76 @@ func recordRoomEvent(ctx context.Context, tx *sql.Tx, roomID, eventID string) (b
 	return count > 0, err
 }
 
-// QueryRoomLog returns newest events first. Empty thread and sender filters
-// match all threads and senders. The sender filter matches the sender ID.
+// SQLite's built-in lower only folds ASCII. Keep Unicode substring matching
+// while filtering before SQLite copies full messages and attachment metadata out.
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("ageage_contains", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		body, _ := args[0].(string)
+		term, _ := args[1].(string)
+		if strings.Contains(strings.ToLower(body), term) {
+			return int64(1), nil
+		}
+		return int64(0), nil
+	})
+}
+
+type RoomLogQuery struct {
+	RoomID, ThreadID, Sender, Query, EventID string
+	AllThreads                               bool
+	AfterSeq, BeforeSeq                      int64
+	Limit                                    int
+}
+
+// QueryRoomLog preserves the room-wide semantics of an empty thread filter.
 func (s *Store) QueryRoomLog(ctx context.Context, roomID, threadID, sender, query string, afterIngestSeq int64, limit int) ([]RoomLogEvent, error) {
-	if limit <= 0 {
-		limit = 100
+	return s.SearchRoomLog(ctx, RoomLogQuery{RoomID: roomID, ThreadID: threadID, AllThreads: threadID == "", Sender: sender, Query: query, AfterSeq: afterIngestSeq, Limit: limit})
+}
+
+// SearchRoomLog returns newest first. By default an empty thread means the main timeline.
+func (s *Store) SearchRoomLog(ctx context.Context, q RoomLogQuery) ([]RoomLogEvent, error) {
+	stmt := "SELECT " + roomLogColumns + " FROM room_log WHERE room_id = ? AND ingest_seq > ? AND redacted = 0"
+	args := []any{q.RoomID, q.AfterSeq}
+	if !q.AllThreads {
+		stmt += " AND thread_id = ?"
+		args = append(args, q.ThreadID)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+roomLogColumns+` FROM room_log
-		WHERE room_id = ? AND ingest_seq > ? AND (? = '' OR thread_id = ?) AND (? = '' OR sender_id = ?)
-		ORDER BY ingest_seq DESC`, roomID, afterIngestSeq, threadID, threadID, sender, sender)
+	if q.BeforeSeq > 0 {
+		stmt += " AND ingest_seq < ?"
+		args = append(args, q.BeforeSeq)
+	}
+	if q.EventID != "" {
+		stmt += " AND event_id = ?"
+		args = append(args, q.EventID)
+	}
+	if q.Sender != "" {
+		stmt += " AND sender_id = ?"
+		args = append(args, q.Sender)
+	}
+	if q.Query != "" {
+		term := strings.ToLower(q.Query)
+		if strings.ToUpper(term) == term {
+			// Uncased text (including Chinese) can stay entirely in SQLite.
+			stmt += " AND instr(body, ?) > 0"
+		} else {
+			stmt += " AND ageage_contains(body, ?)"
+		}
+		args = append(args, term)
+	}
+	if q.Limit <= 0 {
+		q.Limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, stmt+" ORDER BY ingest_seq DESC LIMIT ?", append(args, q.Limit)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	query = strings.ToLower(query)
 	result := make([]RoomLogEvent, 0)
-	for len(result) < limit && rows.Next() {
-		event, err := scanRoomLog(rows)
+	for rows.Next() {
+		entry, err := scanRoomLog(rows)
 		if err != nil {
 			return nil, err
 		}
-		if strings.Contains(strings.ToLower(event.Body), query) {
-			result = append(result, event)
-		}
+		result = append(result, entry)
 	}
 	return result, rows.Err()
 }

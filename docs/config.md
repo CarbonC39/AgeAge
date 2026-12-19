@@ -43,7 +43,7 @@ Online reloads (`!reload`, `ageage reload`, or `SIGHUP`) validate the candidate 
 | `approver_users` | string[] | `admin_users` | Users allowed to approve interactive `ask` requests (`y`/`n`/`a`). |
 | `trigger_users` | string[] | `[]` | Users allowed to trigger runs. An empty list denies all triggers. |
 | `observe_users` | string[] | `[]` | Users whose messages are recorded in `room_log` for ambient context without triggering runs or commands. |
-| `auto_join` | bool | `false` | Accept room invites from `admin_users`. Disabled by default. |
+| `auto_join` | bool | `false` | Accept unencrypted room invitations from `admin_users` and `trigger_users`. Invitations from other users are declined even when auto-join is disabled. |
 | `progress_card` | string | `"details"` | `"details"` (collapsible `<details><summary>`), `"minimal"` (single-line status), or `"off"`. |
 
 ## `[tools]`

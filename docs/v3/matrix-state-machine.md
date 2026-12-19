@@ -47,7 +47,7 @@ COMMIT
 
 ## 2. Room & Event Admission
 
-1. **Auto-join**: Disabled by default (`matrix.auto_join = false`). When enabled, room invites from `admin_users` are accepted.
+1. **Auto-join**: Disabled by default (`matrix.auto_join = false`). When enabled, unencrypted room invites from `admin_users` and `trigger_users` are accepted. Other senders’ invites are actively declined regardless of this setting. A filtered sync checks outstanding invites on restart and after failed rejections without advancing the saved timeline cursor.
 2. **Encryption blocking (E2EE)**:
    - On encountering an `m.room.encryption` state event (either in `/sync` state or timeline), mark `room.encrypted = true` in memory and persist it.
    - Immediately stop all agent triggers, command handling, attachment downloads, and outbound business replies in that room.
@@ -95,7 +95,7 @@ Key invariants:
 No "text-first timer" is used: **pure text triggers with zero artificial delay**.
 
 ### Rule A: Same `/sync` Batch Coalescing
-- Multiple live events from the same `(room_id, thread_id, sender_id)` arriving in the same `/sync` batch are merged in `ingest_seq` order into one logical turn.
+- Multiple live events with the same reply target from the same `(room_id, thread_id, sender_id)` arriving in the same `/sync` batch are merged in `ingest_seq` order into one logical turn.
 - Attachments in that batch are staged as metadata references (`attachment:att-...`) and associated with the text event.
 
 ### Rule B: Group Attachment Pre-Arrival Buffer (`15s`)
@@ -104,9 +104,10 @@ No "text-first timer" is used: **pure text triggers with zero artificial delay**
 - If the same sender triggers the bot within `15s` in the same `(room_id, thread_id)`, buffered attachment metadata is attached to that trigger and downloaded **on demand** after admission.
 - If `15s` expires with no trigger, the buffer entry is dropped with zero media downloads.
 
-### Rule C: Reply Attachment Lookup from `room_log`
+### Rule C: Explicit replies
 - When a trigger event has a true `m.in_reply_to.event_id` (not `is_falling_back: true`), look up the referenced event in local `room_log`.
-- If the target event carries attachment metadata (even if older than 15s), attach that reference to the turn and download on demand (using Matrix v1.11 authenticated endpoint `/_matrix/client/v1/media/download`, falling back to v3 only when the server returns endpoint-not-found; cross-origin `302` redirects strip `Authorization` and re-check `network_policy`).
+- When the target is missing locally, the engine may fetch that single event from the same room. Only text from the current timeline or the thread root can be quoted. A quote can include an unlisted sender and is saved in the turn as untrusted context, capped at 4096 bytes plus a truncation marker. This lookup never adds an event to `room_log`, runs commands or downloads media.
+- If the local target carries authorized attachment metadata (even if older than 15s), attach that reference to the turn and download on demand (using Matrix v1.11 authenticated endpoint `/_matrix/client/v1/media/download`, falling back to v3 only when the server returns endpoint-not-found; cross-origin `302` redirects strip `Authorization` and re-check `network_policy`).
 
 ### Rule D: `ask_user` Independent Coalescing
 - When a run is blocked waiting on `ask_user` in `(room_id, thread_id, session_id)`, incoming messages from the authorized requester matching that scope enter an **independent `ask_user` coalescing queue** (not the general trigger queue) so multi-part replies and attachments resolve the pending question without spawning a competing run or hitting busy rejection.
@@ -144,7 +145,7 @@ An approval object is bound to all 8 fields:
 ## 6. Threading, Session & Run Concurrency
 
 ### Session Identity
-- Keyed by `(room_id, thread_id)`. Root timeline uses `thread_id = ""`.
+- Keyed by `(room_id, thread_id)`. Root timeline uses `thread_id = ""`. The prompt labels it `thread=main`. Ambient history is restricted to the current timeline and precedes the triggering event.
 - SQLite partial unique index enforces at most **one active session** per `(room_id, thread_id)`.
 - Reply vs thread payload construction:
   - In a thread: set `m.relates_to = {rel_type: "m.thread", event_id: thread_root_id, is_falling_back: true, m.in_reply_to: {event_id: reply_to_id}}`.

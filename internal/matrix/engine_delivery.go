@@ -200,6 +200,57 @@ func (e *Engine) runTurn(slot *runSlot, job turnJob) {
 	e.reply(ctx, input, "final", FormattedMessage{Body: output.Text})
 }
 
+// loadReply resolves only the explicitly referenced message. Remote text is
+// untrusted context, never an ingested event, command or downloadable attachment.
+func (e *Engine) loadReply(ctx context.Context, input *TurnInput, session store.Session) (*Attachment, error) {
+	target := input.ReplyToEventID
+	sameThread := func(thread string) bool {
+		return thread == input.ThreadID || (target == input.ThreadID && thread == "")
+	}
+	entry, found, err := e.db.GetRoomEvent(ctx, input.RoomID, target)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		if entry.Redacted || entry.IngestSeq <= session.ClearedAfterIngestSeq || !sameThread(entry.ThreadID) {
+			return nil, nil
+		}
+		input.ReplySender, input.ReplyBody = entry.SenderID, entry.Body
+		return loggedAttachment(entry)
+	}
+	if err := e.checkRoom(ctx, input.RoomID); err != nil {
+		return nil, err
+	}
+	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	evt, err := e.transport.GetEvent(lookup, id.RoomID(input.RoomID), id.EventID(target))
+	if err != nil {
+		e.logger.Warn("Matrix reply unavailable", "room_id", input.RoomID, "error", err)
+		return nil, nil
+	}
+	if evt == nil || string(evt.ID) != target || (evt.RoomID != "" && string(evt.RoomID) != input.RoomID) ||
+		evt.Sender == "" || evt.Type.Type != event.EventMessage.Type || evt.Unsigned.RedactedBecause != nil {
+		return nil, nil
+	}
+	if err := e.checkRoom(ctx, input.RoomID); err != nil {
+		return nil, err
+	}
+	// Never backfill pruned, previously logged messages across a clear.
+	if session.ClearedAfterIngestSeq > 0 && e.trustRole(e.configSnapshot(), string(evt.Sender)) != "" {
+		return nil, nil
+	}
+	content, ok := parsed(evt).(*event.MessageEventContent)
+	if !ok || (content.MsgType != event.MsgText && content.MsgType != event.MsgNotice && content.MsgType != event.MsgEmote) ||
+		content.RelatesTo.GetReplaceID() != "" || !sameThread(string(content.RelatesTo.GetThreadParent())) {
+		return nil, nil
+	}
+	input.ReplySender, input.ReplyBody = string(evt.Sender), content.Body
+	if content.RelatesTo.GetReplyTo() != "" {
+		input.ReplyBody = event.TrimReplyFallbackText(input.ReplyBody)
+	}
+	return nil, nil
+}
+
 func (e *Engine) stageInput(ctx context.Context, input *TurnInput, session store.Session, attachments []Attachment) (func(), error) {
 	var refs []string
 	release := func() {
@@ -208,7 +259,7 @@ func (e *Engine) stageInput(ctx context.Context, input *TurnInput, session store
 		}
 	}
 	if input.ReplyToEventID != "" {
-		attachment, err := lookupAttachment(ctx, e.db, input.RoomID, input.ReplyToEventID)
+		attachment, err := e.loadReply(ctx, input, session)
 		if err != nil {
 			return release, err
 		}

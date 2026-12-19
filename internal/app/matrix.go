@@ -172,6 +172,10 @@ func (a *application) askUser(ctx context.Context, question string, options []st
 		for _, file := range answer.Attachments {
 			refs = append(refs, file.Ref)
 		}
+		if answer.ReplySender != "" {
+			quote := runtime.RoomContextEntry{SenderID: answer.ReplySender, Body: answer.ReplyBody}
+			return runtime.BuildUserTurnEnvelope(answer.Text, runtime.TurnContext{Reply: &quote}, 0), refs, nil
+		}
 		return answer.Text, refs, nil
 	}
 }
@@ -297,7 +301,14 @@ func (cb matrixCallbacks) turn(ctx context.Context, input matrix.TurnInput, retr
 		if !found || sess.RoomID != input.RoomID || sess.ThreadID != input.ThreadID {
 			return matrix.TurnOutput{}, cb.requestError(store.ErrNotFound)
 		}
-		if input.ThreadID != "" && cb.matrix != nil {
+		if input.ReplyToEventID != "" {
+			if input.ReplySender != "" {
+				contextData.Reply = &runtime.RoomContextEntry{SenderID: input.ReplySender, Body: input.ReplyBody}
+			} else {
+				contextData.MissingContext = append(contextData.MissingContext, "replied-to message")
+			}
+		}
+		if input.ThreadID != "" && cb.matrix != nil && input.ThreadID != input.ReplyToEventID {
 			root, rootErr := cb.matrix.FetchThreadRoot(ctx, input.RoomID, input.ThreadID)
 			if rootErr != nil {
 				cb.log.Warn("Matrix thread root unavailable", "error", rootErr)
@@ -306,11 +317,16 @@ func (cb matrixCallbacks) turn(ctx context.Context, input matrix.TurnInput, retr
 				contextData.ThreadRootSummary = root
 			}
 		}
-		events, queryErr := cb.db.QueryRoomLog(ctx, input.RoomID, input.ThreadID, "", "", sess.ClearedAfterIngestSeq, 20)
+		events, queryErr := cb.db.SearchRoomLog(ctx, store.RoomLogQuery{
+			RoomID: input.RoomID, ThreadID: input.ThreadID, AfterSeq: sess.ClearedAfterIngestSeq, BeforeSeq: input.IngestSeq, Limit: 20,
+		})
 		if queryErr != nil {
 			cb.log.Warn("Matrix room history unavailable", "error", queryErr)
 			contextData.MissingContext = append(contextData.MissingContext, "recent room messages")
 		} else {
+			if contextData.Reply != nil {
+				events = slices.DeleteFunc(events, func(e store.RoomLogEvent) bool { return e.EventID == input.ReplyToEventID })
+			}
 			contextData.RoomLog = roomContextEntries(events, input.IngestSeq)
 		}
 		out, runErr := s.runtime.RunTurn(ctx, runtime.TurnRequest{SessionID: input.SessionID, EventID: input.EventID,

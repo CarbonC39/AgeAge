@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	_ "modernc.org/sqlite"
 )
 
 //go:embed schema.sql
@@ -145,6 +144,9 @@ func (s *Store) initialize(ctx context.Context) error {
 		}
 		return nil
 	}); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS idx_room_log_thread_seq ON room_log(room_id, thread_id, ingest_seq DESC)"); err != nil {
 		return err
 	}
 	if err := s.reapUnready(ctx, &GCStats{}); err != nil {

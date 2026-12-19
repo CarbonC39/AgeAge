@@ -978,3 +978,35 @@ func TestLiveConverterDefaultTempDir(t *testing.T) {
 	result := execute(t, t.Context(), read, map[string]any{"path": "document.pdf"})
 	requireText(t, result.Text, "fixture")
 }
+
+func TestChatHistoryTimelineAndPaging(t *testing.T) {
+	db, session, ctx := sessionFixture(t)
+	main, err := db.GetOrCreateActiveSession(ctx, session.RoomID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = WithScope(ctx, Scope{SessionID: main.ID, RoomID: main.RoomID})
+	entry := func(id, thread, body string) store.RoomLogEvent {
+		return store.RoomLogEvent{RoomID: main.RoomID, EventID: id, ThreadID: thread, TrustRole: "trigger", SenderID: "@sender", Body: body}
+	}
+	const body = "  Ä  %_\n\n\tcode\n  "
+	rows, err := db.CommitSyncBatch(ctx, "test", "1", nil, nil, []store.RoomLogEvent{
+		entry("$a", "", body), entry("$b", "$thread", "thread only"), entry("$c", "", "recent"), entry("$d", "", "removed"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ApplyRedaction(ctx, main.RoomID, "$d"); err != nil {
+		t.Fatal(err)
+	}
+	h := NewChatHistory(db)
+	first := execute(t, ctx, h, map[string]any{"limit": 1})
+	requireText(t, first.Text, `thread="main"`, `event="$c"`, "recent")
+	next := execute(t, ctx, h, map[string]any{"before_seq": rows[2].IngestSeq})
+	requireText(t, next.Text, ">"+body+"</message>")
+	if strings.Contains(next.Text, "thread only") || strings.Contains(next.Text, "recent") {
+		t.Fatal(next.Text)
+	}
+	requireText(t, execute(t, ctx, h, map[string]any{"query": "ä  %_"}).Text, body)
+	requireText(t, execute(t, ctx, h, map[string]any{"scope": "room", "thread_id": "$thread", "event_id": "$b", "after_seq": rows[0].IngestSeq}).Text, `thread="$thread"`, "thread only")
+}

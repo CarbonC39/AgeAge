@@ -272,7 +272,9 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 
 ### `chat_history`
 - **Risk**: `read` · **Idempotent**: `true`
-- **Behavior**: Queries local `room_log` for the current room/thread strictly after `cleared_after_ingest_seq`. Optional fields: `query`, `sender`, `limit`.
+- **Behavior**: Searches local, non-redacted messages after the session clear boundary, newest first. The default scope is the current thread or the main timeline. Use `scope="room"` for all threads, optionally restricted by `thread_id`.
+- Filter by exact `sender`, `event_id`, or case-insensitive literal substring `query`. The exclusive bounds `before_seq` and `after_seq` support paging. For older messages, pass the last result’s `seq` as `before_seq`.
+- Results include event and thread IDs and XML-escaped bodies with original whitespace. The default `limit` is 10 (maximum 100). Pages stop between messages at about 16 KiB, always including the first match in full.
 
 ### `memory_read`
 - **Risk**: `read` · **Idempotent**: `true`

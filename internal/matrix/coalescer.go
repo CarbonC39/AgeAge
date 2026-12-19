@@ -1,7 +1,6 @@
 package matrix
 
 import (
-	"context"
 	"encoding/json"
 	"path"
 	"slices"
@@ -172,7 +171,7 @@ func groupMessages(messages []liveMessage) []messageGroup {
 			answers[key] = len(groups)
 		} else if previous >= 0 {
 			last := &groups[previous]
-			if last.first.senderScope == msg.senderScope && !standalone(last.first) && !standalone(msg) &&
+			if last.first.senderScope == msg.senderScope && last.first.replyTo == msg.replyTo && !standalone(last.first) && !standalone(msg) &&
 				!(isCommand(last.first) && isCommand(msg)) {
 				last.items = append(last.items, msg)
 				if msg.wake && (!last.first.wake || isCommand(msg) ||
@@ -275,14 +274,6 @@ func mediaFilename(name string) string {
 		return "attachment"
 	}
 	return name
-}
-
-func lookupAttachment(ctx context.Context, db *store.Store, roomID, eventID string) (*Attachment, error) {
-	entry, ok, err := db.GetRoomEvent(ctx, roomID, eventID)
-	if err != nil || !ok || entry.Redacted {
-		return nil, err
-	}
-	return loggedAttachment(entry)
 }
 
 func loggedAttachment(entry store.RoomLogEvent) (*Attachment, error) {

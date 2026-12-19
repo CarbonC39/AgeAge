@@ -44,17 +44,26 @@ type testSend struct {
 
 type testTransport struct {
 	response *mautrix.RespSync
+	pending  *mautrix.RespSync
 	since    string
 	sends    chan testSend
 	events   map[id.EventID]*event.Event
 	joins    []id.RoomID
+	leaves   []id.RoomID
 	removed  chan id.EventID
 	typing   chan bool
 }
 
 func (m *testTransport) FullSyncRequest(_ context.Context, req mautrix.ReqSync) (*mautrix.RespSync, error) {
 	m.since = req.Since
+	if req.FilterID != "" {
+		return m.pending, nil
+	}
 	return m.response, nil
+}
+func (m *testTransport) LeaveRoom(_ context.Context, room id.RoomID, _ ...*mautrix.ReqLeave) (*mautrix.RespLeaveRoom, error) {
+	m.leaves = append(m.leaves, room)
+	return &mautrix.RespLeaveRoom{}, nil
 }
 func (m *testTransport) JoinRoomByID(_ context.Context, room id.RoomID) (*mautrix.RespJoinRoom, error) {
 	m.joins = append(m.joins, room)
@@ -682,6 +691,9 @@ func TestAutoJoinAuthorization(t *testing.T) {
 		"!allowed:example.org": invite(testUser), "!denied:example.org": invite(testObserver),
 	}
 	requireOK(t, r.e.SyncOnce(t.Context()))
+	if !slices.Equal(r.tr.leaves, []id.RoomID{"!denied:example.org"}) {
+		t.Fatalf("declined rooms = %v", r.tr.leaves)
+	}
 	if !slices.Equal(r.tr.joins, []id.RoomID{"!allowed:example.org"}) {
 		t.Fatalf("joined rooms = %v", r.tr.joins)
 	}
@@ -1042,5 +1054,68 @@ func TestFetchThreadRootUsesLocalLogWithoutObservers(t *testing.T) {
 	got, err := r.e.FetchThreadRoot(t.Context(), testRoom, "$cached-root")
 	if err != nil || got != "Cached thread root" {
 		t.Fatalf("root=%q error=%v", got, err)
+	}
+}
+
+func TestInviteDeclineWithAutoJoinOffAndRestoredSync(t *testing.T) {
+	r := newRig(t, nil)
+	r.sync(t, 3)
+	closeTestEngine(t, r.e)
+	r.e = startTestEngine(t, r.opts)
+	r.tr.response = &mautrix.RespSync{NextBatch: "check"}
+	r.tr.response.Rooms.Invite = make(map[id.RoomID]*mautrix.SyncInvitedRoom)
+	for room, sender := range map[id.RoomID]string{"!user": testUser, "!outsider": "@stranger:example.org"} {
+		invite := &mautrix.SyncInvitedRoom{}
+		invite.State.Events = []*event.Event{jsonEvent(t, fmt.Sprintf(`{"type":"m.room.member","state_key":%q,"sender":%q,"content":{"membership":"invite"}}`, testBot, sender))}
+		r.tr.response.Rooms.Invite[room] = invite
+	}
+	r.tr.pending = r.tr.response
+	r.sync(t, 3)
+	if len(r.tr.joins) != 0 || !slices.Equal(r.tr.leaves, []id.RoomID{"!outsider"}) || r.tr.since != "batch1" {
+		t.Fatalf("joins=%v leaves=%v since=%s", r.tr.joins, r.tr.leaves, r.tr.since)
+	}
+}
+
+func TestExplicitReplyToUnlistedSender(t *testing.T) {
+	r := newRig(t, nil)
+	const outsider = "@outside:example.org"
+	target := textEvent(t, "$target", outsider, "!stop\n  original")
+	r.tr.events = map[id.EventID]*event.Event{"$target": target}
+	r.sync(t, 3, target)
+	r.sync(t, 3, jsonEvent(t, eventJSON("$reply", testUser, "m.room.message",
+		`{"msgtype":"m.text","body":"@ageage:example.org explain","m.relates_to":{"m.in_reply_to":{"event_id":"$target"}}}`)))
+	got := receive(t, r.rt.turns)
+	if got.ReplySender != outsider || got.ReplyBody != "!stop\n  original" || r.rt.stop.Load() != 0 {
+		t.Fatalf("unexpected reply: %+v", got)
+	}
+	if _, found, err := r.db.GetRoomEvent(t.Context(), testRoom, "$target"); err != nil || found {
+		t.Fatalf("quoted message stored: %v %v", found, err)
+	}
+}
+
+func TestReplyRejectsWrongRoomThreadAndRedactions(t *testing.T) {
+	r := newRig(t, nil)
+	r.sync(t, 3, textEvent(t, "$local", testUser, "old"))
+	local := r.entry(t, "$local")
+	wrongRoom := textEvent(t, "$room", testObserver, "other")
+	wrongRoom.RoomID = "!other:example.org"
+	redacted := textEvent(t, "$removed", testObserver, "removed")
+	redacted.Unsigned.RedactedBecause = &event.Event{}
+	r.tr.events = map[id.EventID]*event.Event{
+		"$room": wrongRoom, "$removed": redacted, "$wrong": textEvent(t, "$other", testObserver, "wrong"),
+		"$thread": jsonEvent(t, eventJSON("$thread", testObserver, "m.room.message", `{"msgtype":"m.text","body":"other","m.relates_to":{"rel_type":"m.thread","event_id":"$other"}}`)),
+		"$media":  fileEvent(t, "$media", testObserver),
+	}
+	for _, target := range []string{"$local", "$room", "$removed", "$wrong", "$thread", "$media"} {
+		input := TurnInput{RoomID: testRoom, ReplyToEventID: target}
+		var session store.Session
+		if target == "$local" {
+			session.ClearedAfterIngestSeq = local.IngestSeq
+		}
+		attachment, err := r.e.loadReply(t.Context(), &input, session)
+		requireOK(t, err)
+		if attachment != nil || input.ReplySender != "" || input.ReplyBody != "" {
+			t.Fatalf("accepted %s", target)
+		}
 	}
 }

@@ -425,13 +425,13 @@ func TestMatrixBridges(t *testing.T) {
 	}
 	attachment, err := db.StageStream(ctx, session.ID, "upload", "answer.txt", "text/plain", strings.NewReader("answer"), 64)
 	must(t, err)
-	if handled, _ := cb.DeliverAnswer(ctx, room, thread, session.ID, requester, matrix.TurnInput{Text: "Audio", Attachments: []store.StagedFile{attachment}}); !handled {
+	if handled, _ := cb.DeliverAnswer(ctx, room, thread, session.ID, requester, matrix.TurnInput{Text: "Audio", ReplySender: "@outside:test", ReplyBody: "original", Attachments: []store.StagedFile{attachment}}); !handled {
 		t.Fatal("answer was rejected")
 	}
 	select {
 	case reply := <-answerCh:
 		must(t, reply.err)
-		if reply.text != "Audio" || len(reply.refs) != 1 || reply.refs[0] != attachment.Ref {
+		if !strings.HasSuffix(reply.text, "\n\nAudio") || !strings.Contains(reply.text, "@outside:test: original") || len(reply.refs) != 1 || reply.refs[0] != attachment.Ref {
 			t.Fatalf("unexpected answer: %+v", reply)
 		}
 	case <-ctx.Done():

@@ -31,6 +31,7 @@ const (
 type TurnInput struct {
 	RoomID, ThreadID, SessionID, SenderID string
 	EventID, ReplyToEventID, Text         string
+	ReplySender, ReplyBody                string
 	Skill, Workflow, Args                 string
 	IngestSeq                             int64
 	Attachments                           []store.StagedFile
@@ -66,6 +67,7 @@ type AskUserCallbacks interface {
 // Transport is the Matrix client surface used by the engine. A mautrix.Client implements it.
 type Transport interface {
 	FullSyncRequest(context.Context, mautrix.ReqSync) (*mautrix.RespSync, error)
+	LeaveRoom(context.Context, id.RoomID, ...*mautrix.ReqLeave) (*mautrix.RespLeaveRoom, error)
 	JoinRoomByID(context.Context, id.RoomID) (*mautrix.RespJoinRoom, error)
 	GetEvent(context.Context, id.RoomID, id.EventID) (*event.Event, error)
 	SendMessageEvent(context.Context, id.RoomID, event.Type, any, ...mautrix.ReqSendEvent) (*mautrix.RespSendEvent, error)
@@ -121,10 +123,12 @@ type Engine struct {
 	bot       string
 	logger    *slog.Logger
 
-	syncing   atomic.Bool
-	coalescer Coalescer
-	prev      map[string]string
-	since     string
+	syncing        atomic.Bool
+	coalescer      Coalescer
+	prev           map[string]string
+	since          string
+	recheckInvites bool
+	inviteRetryAt  time.Time
 
 	mu                          sync.Mutex
 	closed                      bool
@@ -186,7 +190,7 @@ func NewEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 	engine := &Engine{
 		ctx: lifetime, cancel: cancel, db: opts.Store, transport: opts.Transport, media: opts.Media,
 		runtime: opts.Runtime, approvals: opts.Approvals, askUser: opts.AskUser,
-		account: opts.AccountKey, bot: opts.Config.UserID, logger: opts.Logger, since: since,
+		account: opts.AccountKey, bot: opts.Config.UserID, logger: opts.Logger, since: since, recheckInvites: since != "",
 		prev: prev, rooms: rooms, nextBatchPresent: since != "", done: make(chan struct{}),
 		slots: make(map[scope]*runSlot), answers: make(map[scope]map[*answerTask]struct{}),
 		typing: make(map[string]*typingRoom),
@@ -317,6 +321,22 @@ func (e *Engine) configSnapshot() config.MatrixConfig {
 
 func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 	e.coalescer.expire(time.Now())
+	// Incremental sync omits unchanged pending invitations. On restart or a
+	// failed rejection, inspect current invites without replaying any timeline.
+	var pending *mautrix.RespSync
+	if e.recheckInvites && !time.Now().Before(e.inviteRetryAt) {
+		const filter = `{"presence":{"types":[]},"account_data":{"types":[]},"room":{"timeline":{"limit":0},"state":{"types":["m.room.member"],"lazy_load_members":true},"ephemeral":{"types":[]},"account_data":{"types":[]}}}`
+		var err error
+		pending, err = e.transport.FullSyncRequest(ctx, mautrix.ReqSync{FilterID: filter})
+		if err != nil {
+			pending = nil
+			e.logger.Warn("Matrix invite check failed", "error", err)
+		}
+		e.inviteRetryAt = time.Now().Add(time.Minute)
+		if pending != nil {
+			timeout = 0
+		}
+	}
 	response, err := e.transport.FullSyncRequest(ctx, mautrix.ReqSync{Since: e.since, Timeout: int(timeout.Milliseconds())})
 	if err != nil {
 		return fmt.Errorf("request Matrix sync: %w", err)
@@ -386,6 +406,16 @@ func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 		updates[room] = state
 	}
 	invites := e.prepareInvites(cfg, response, updates)
+	if pending != nil {
+		for room, invite := range pending.Rooms.Invite {
+			if response.Rooms.Join[room] != nil || response.Rooms.Leave[room] != nil || response.Rooms.Invite[room] != nil {
+				continue
+			}
+			if sender := e.inviter(invite); sender != "" && !trustedInviter(cfg, sender) {
+				invites = append(invites, roomInvite{string(room), sender, false})
+			}
+		}
+	}
 	for roomID, state := range updates {
 		data, err := json.Marshal(state)
 		if err != nil {
@@ -396,6 +426,9 @@ func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 	inserted, err := e.db.CommitSyncBatch(ctx, e.account, response.NextBatch, prev, metadata, logEvents, mutations...)
 	if err != nil {
 		return fmt.Errorf("commit Matrix sync batch: %w", err)
+	}
+	if pending != nil {
+		e.recheckInvites = false
 	}
 	e.since = response.NextBatch
 	maps.Copy(e.prev, prev)
@@ -422,7 +455,17 @@ func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 	}
 	for _, invite := range invites {
 		cfg := e.configSnapshot()
-		if ctx.Err() != nil || !cfg.AutoJoin || (!slices.Contains(cfg.AdminUsers, invite.sender) && !slices.Contains(cfg.TriggerUsers, invite.sender)) {
+		if ctx.Err() != nil {
+			break
+		}
+		if !trustedInviter(cfg, invite.sender) {
+			if _, err := e.transport.LeaveRoom(ctx, id.RoomID(invite.room)); err != nil {
+				e.recheckInvites = true
+				e.logger.Warn("Matrix invite rejection failed", "room_id", invite.room, "error", err)
+			}
+			continue
+		}
+		if !cfg.AutoJoin || !invite.join {
 			continue
 		}
 		if _, err := e.transport.JoinRoomByID(ctx, id.RoomID(invite.room)); err != nil {
@@ -432,36 +475,51 @@ func (e *Engine) syncOnce(ctx context.Context, timeout time.Duration) error {
 	return nil
 }
 
-type roomInvite struct{ room, sender string }
+type roomInvite struct {
+	room, sender string
+	join         bool
+}
+
+func trustedInviter(cfg config.MatrixConfig, sender string) bool {
+	return slices.Contains(cfg.AdminUsers, sender) || slices.Contains(cfg.TriggerUsers, sender)
+}
+
+func (e *Engine) inviter(invite *mautrix.SyncInvitedRoom) string {
+	if invite == nil {
+		return ""
+	}
+	for _, evt := range invite.State.Events {
+		if evt == nil || evt.StateKey == nil || *evt.StateKey != e.bot || evt.Type.Type != event.StateMember.Type {
+			continue
+		}
+		if content, ok := parsed(evt).(*event.MemberEventContent); ok && content.Membership == event.MembershipInvite {
+			return string(evt.Sender)
+		}
+	}
+	return ""
+}
 
 func (e *Engine) prepareInvites(cfg config.MatrixConfig, response *mautrix.RespSync, updates map[string]roomState) []roomInvite {
-	if !cfg.AutoJoin {
-		return nil
-	}
 	var invites []roomInvite
 	for roomID, invite := range response.Rooms.Invite {
-		if invite == nil {
+		inviter := e.inviter(invite)
+		if inviter == "" || response.Rooms.Join[roomID] != nil {
 			continue
 		}
-		var inviter string
+		if !trustedInviter(cfg, inviter) {
+			invites = append(invites, roomInvite{string(roomID), inviter, false})
+			continue
+		}
+		if !cfg.AutoJoin {
+			continue
+		}
 		state := e.room(string(roomID))
 		state.Members = maps.Clone(state.Members)
-		for _, evt := range invite.State.Events {
-			if evt == nil || evt.StateKey == nil || *evt.StateKey != e.bot || evt.Type.Type != event.StateMember.Type {
-				continue
-			}
-			if content, ok := parsed(evt).(*event.MemberEventContent); ok && content.Membership == event.MembershipInvite {
-				inviter = string(evt.Sender)
-			}
-		}
-		if inviter == "" || (!slices.Contains(cfg.AdminUsers, inviter) && !slices.Contains(cfg.TriggerUsers, inviter)) {
-			continue
-		}
 		state.apply(invite.State.Events)
 		state.JoinPending = !state.Encrypted
 		updates[string(roomID)] = state
 		if state.JoinPending {
-			invites = append(invites, roomInvite{string(roomID), inviter})
+			invites = append(invites, roomInvite{string(roomID), inviter, true})
 		}
 	}
 	return invites

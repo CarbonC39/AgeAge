@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -29,19 +30,10 @@ func NewScheduler(database *store.Store, execute Executor, deliver Deliver) *Sch
 	return &Scheduler{Store: database, Executor: execute, Deliver: deliver, wake: make(chan struct{}, 1)}
 }
 
-type cronKey struct{}
+func InCronContext(ctx context.Context) bool { return policy.InScheduledRun(ctx) }
 
-func InCronContext(ctx context.Context) bool {
-	marked, _ := ctx.Value(cronKey{}).(bool)
-	return marked
-}
-
-// Dispatch marks calls to the policy dispatcher with the cron execution scope.
+// Dispatch invokes the policy pipeline with any scheduled caller context.
 func Dispatch(ctx context.Context, dispatcher *policy.ToolDispatcher, request policy.DispatchRequest) (policy.ToolResult, error) {
-	if InCronContext(ctx) {
-		request.Cron = true
-		request.Unattended = true
-	}
 	return dispatcher.Dispatch(ctx, request)
 }
 
@@ -54,21 +46,25 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	cutoff := time.Now().Truncate(time.Minute)
 	for {
 		now := time.Now()
-		err := s.tick(ctx, now, cutoff, workers.Go)
-		if err != nil {
-			return err
+		prepareErr, readErr := s.tick(ctx, now, cutoff, workers.Go)
+		if prepareErr != nil && ctx.Err() == nil {
+			slog.Warn("Could not prepare cron jobs", "error", prepareErr)
 		}
-		cutoff = time.UnixMilli(now.UnixMilli())
 		next := now.Truncate(time.Minute).Add(time.Minute)
-		jobs, err := s.Store.ListJobs(ctx)
-		if err != nil {
-			return err
-		}
-		for _, job := range jobs {
-			due := time.UnixMilli(job.NextRunAt)
-			if job.Enabled && due.After(now) && due.Before(next) {
-				next = due
+		if readErr == nil {
+			cutoff = time.UnixMilli(now.UnixMilli())
+			var jobs []store.Job
+			jobs, readErr = s.Store.ListJobs(ctx)
+			for _, job := range jobs {
+				due := time.UnixMilli(job.NextRunAt)
+				if job.Enabled && due.After(now) && due.Before(next) {
+					next = due
+				}
 			}
+		}
+		if readErr != nil && ctx.Err() == nil {
+			slog.Warn("Could not read cron jobs", "error", readErr)
+			next = time.Now().Add(5 * time.Second)
 		}
 		timer := time.NewTimer(time.Until(next))
 		select {
@@ -86,15 +82,16 @@ func (s *Scheduler) Run(ctx context.Context) error {
 func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	return s.tick(ctx, now, now.Truncate(time.Minute), workers.Go)
+	prepareErr, readErr := s.tick(ctx, now, now.Truncate(time.Minute), workers.Go)
+	return errors.Join(prepareErr, readErr)
 }
 
-func (s *Scheduler) tick(ctx context.Context, now, cutoff time.Time, launch func(func())) error {
+func (s *Scheduler) tick(ctx context.Context, now, cutoff time.Time, launch func(func())) (prepareErr, readErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	jobs, err := s.Store.DueJobs(ctx, now.UnixMilli())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var failures error
 	for _, job := range jobs {
@@ -115,7 +112,7 @@ func (s *Scheduler) tick(ctx context.Context, now, cutoff time.Time, launch func
 			_, _ = s.execute(ctx, job, slot)
 		})
 	}
-	return failures
+	return failures, nil
 }
 
 func (s *Scheduler) prepare(ctx context.Context, job store.Job, now, cutoff time.Time) (store.JobRun, error) {
@@ -263,7 +260,7 @@ func (s *Scheduler) ClaimManual(ctx context.Context, id string) (store.JobRun, f
 		if err != nil {
 			return run, errors.Join(err, execErr)
 		}
-		return finished, nil
+		return finished, execErr
 	}, nil
 }
 
@@ -272,7 +269,7 @@ func (s *Scheduler) claimManualLocked(ctx context.Context, job store.Job) (store
 		s.mu.Unlock()
 		return store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job is already running."}
 	}
-	if caller, ok := ctx.Value(scopeKey{}).(Scope); ok && caller.SessionID != "" {
+	if caller, ok := policy.CallerScopeFromContext(ctx); ok && caller.SessionID != "" {
 		sessions, err := s.Store.ListSessions(ctx, job.RoomID, job.ThreadID)
 		if err != nil {
 			s.mu.Unlock()
@@ -304,7 +301,7 @@ func (s *Scheduler) claimManualLocked(ctx context.Context, job store.Job) (store
 }
 
 func (s *Scheduler) execute(ctx context.Context, job store.Job, run store.JobRun) (string, error) {
-	output, err := invoke(context.WithValue(ctx, cronKey{}, true), s.Executor, job)
+	output, err := invoke(policy.WithScheduledRun(ctx), s.Executor, job)
 	status, message := "succeeded", ""
 	if err != nil {
 		status, message = "failed", err.Error()

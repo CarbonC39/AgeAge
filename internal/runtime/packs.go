@@ -116,7 +116,7 @@ func NewPackCatalog(opts PackCatalogOptions) *PackCatalog {
 	}
 	return &PackCatalog{
 		store: opts.Store, always: copyPacks(opts.Always), onDemand: copyPacks(opts.OnDemand),
-		skills: skills, workflows: maps.Clone(opts.Workflows), maxOpen: opts.MaxOpenPacks,
+		skills: skills, workflows: maps.Clone(opts.Workflows), maxOpen: positiveOr(opts.MaxOpenPacks, 2),
 	}
 }
 
@@ -149,6 +149,9 @@ type OpenPackOutcome struct {
 // OpenPack returns extension information or mounts tools for the given session.
 func (c *PackCatalog) OpenPack(ctx context.Context, sessionID, name string) (OpenPackOutcome, error) {
 	name = strings.TrimSpace(name)
+	if c.always[name] != nil {
+		return OpenPackOutcome{Result: policy.ToolResult{Text: fmt.Sprintf("Pack %q is already active.", name)}, UsedPacks: []string{name}}, nil
+	}
 	if pack := c.onDemand[name]; pack != nil {
 		opened, err := c.mount(ctx, sessionID, []string{name})
 		return OpenPackOutcome{
@@ -163,7 +166,7 @@ func (c *PackCatalog) OpenPack(ctx context.Context, sessionID, name string) (Ope
 			OpenedPacks: opened, UsedPacks: sortedUniqueCopy(skill.Requires),
 		}, err
 	}
-	if workflow, ok := c.workflows[strings.TrimPrefix(name, "workflow:")]; ok && strings.HasPrefix(name, "workflow:") {
+	if workflow, ok := c.workflows[strings.TrimPrefix(name, "workflow:")]; ok {
 		filename := workflow.Filename
 		if filename == "" {
 			filename = strings.TrimPrefix(name, "workflow:") + ".star"
@@ -190,34 +193,30 @@ func (c *PackCatalog) OpenPack(ctx context.Context, sessionID, name string) (Ope
 }
 
 func (c *PackCatalog) mount(ctx context.Context, sessionID string, requested []string) ([]string, error) {
-	opened, err := c.sessionPacks(ctx, sessionID)
-	if err != nil {
-		return nil, err
+	for {
+		opened, err := c.sessionPacks(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		next, err := c.mergePacks(opened, requested)
+		if err != nil || slices.Equal(next, opened) {
+			return opened, err
+		}
+		if _, err := c.toolsFor(ctx, next); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		current, err := c.sessionPacks(ctx, sessionID)
+		if err == nil && slices.Equal(current, opened) {
+			err = c.setOpened(ctx, sessionID, next)
+			c.mu.Unlock()
+			return next, err
+		}
+		c.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 	}
-	next, err := c.mergePacks(opened, requested)
-	if err != nil || slices.Equal(next, opened) {
-		return opened, err
-	}
-	if _, err := c.toolsFor(ctx, next); err != nil {
-		return nil, err
-	}
-
-	// Discovery can block on an external server. Recheck the session after it
-	// finishes so concurrent opens cannot lose updates or exceed the cap.
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	opened, err = c.sessionPacks(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	next, err = c.mergePacks(opened, requested)
-	if err != nil || slices.Equal(next, opened) {
-		return opened, err
-	}
-	if _, err := c.toolsFor(ctx, next); err != nil {
-		return nil, err
-	}
-	return next, c.setOpened(ctx, sessionID, next)
 }
 
 func (c *PackCatalog) mergePacks(opened, requested []string) ([]string, error) {

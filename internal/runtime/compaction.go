@@ -216,7 +216,7 @@ func pruneHistory(history []historyRecord, projected, window, recent int, active
 	for _, id := range protected {
 		protectedTokens += cost[id]
 	}
-	for len(protected) > 0 && protectedTokens >= window*prunePercent/100 {
+	for len(protected) > 1 && protectedTokens >= window*prunePercent/100 {
 		protectedTokens -= cost[protected[0]]
 		protected = protected[1:]
 	}
@@ -267,8 +267,18 @@ func splitForCompaction(history []historyRecord, projected, window, recent int, 
 	if i := slices.Index(ids, activeTurn); i >= 0 {
 		ids = ids[:i]
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 && !force && projected < window*hardPrunePercent/100 {
 		return compactionSplit{}
+	}
+	latestExchange := len(history)
+	if len(ids) == 0 && activeTurn != "" {
+		for j := len(history) - 1; j >= 0; j-- {
+			r := history[j]
+			if !r.Compacted && r.row.TurnID == activeTurn && r.msg.Role == "assistant" && len(r.msg.ToolCalls) > 0 {
+				latestExchange = j
+				break
+			}
+		}
 	}
 
 	var split compactionSplit
@@ -284,7 +294,7 @@ func splitForCompaction(history []historyRecord, projected, window, recent int, 
 	}
 	count := 0
 	if force {
-		count = max(1, len(ids)-recent)
+		count = min(len(ids), max(1, len(ids)-recent))
 	} else {
 		target := window * compactToPercent / 100
 		// Prefer retaining the recent window when it fits below the trigger.
@@ -296,7 +306,7 @@ func splitForCompaction(history []historyRecord, projected, window, recent int, 
 			}
 		}
 	}
-	if count == 0 {
+	if count == 0 && latestExchange == len(history) {
 		return compactionSplit{}
 	}
 	overflow := make(map[string]bool, count)
@@ -309,10 +319,12 @@ func splitForCompaction(history []historyRecord, projected, window, recent int, 
 			used[r.row.TurnID] = append(used[r.row.TurnID], r.UsedPacks...)
 		}
 	}
-	for _, r := range history {
+	for j, r := range history {
+		olderExchange := j < latestExchange && latestExchange < len(history) && r.row.TurnID == activeTurn &&
+			(r.msg.Role == "assistant" || r.msg.Role == "tool" || r.row.Kind == "resource")
 		switch {
 		case r.row.Kind == "summary", r.isSnapshot():
-		case r.Compacted || !overflow[r.row.TurnID]:
+		case r.Compacted || (!overflow[r.row.TurnID] && !olderExchange):
 			split.retained = append(split.retained, r)
 		default:
 			split.overflow = append(split.overflow, r)
@@ -324,6 +336,21 @@ func splitForCompaction(history []historyRecord, projected, window, recent int, 
 		}
 	}
 	return split
+}
+
+func fallbackSummary(split compactionSplit) string {
+	parts := []string{"[Compaction fallback: excerpts from earlier context]"}
+	if split.previous != nil {
+		parts = append(parts, "Previous summary: "+truncateUTF8(messageText(split.previous.msg), 512))
+	}
+	for _, r := range split.overflow[max(0, len(split.overflow)-4):] {
+		text := truncateUTF8(messageText(r.msg), 256)
+		for _, call := range r.msg.ToolCalls[:min(4, len(r.msg.ToolCalls))] {
+			text += " Tool: " + call.Function.Name
+		}
+		parts = append(parts, r.msg.Role+": "+text)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func summaryInput(split compactionSplit) []llm.Message {
@@ -371,19 +398,18 @@ func (e *Engine) compact(ctx context.Context, sessionID string, history []histor
 	if err := ctx.Err(); err != nil {
 		return history, "", false, err
 	}
+	if summary == "" {
+		summary = fallbackSummary(split)
+	}
 	snapshot, err := e.captureSnapshot(ctx, sessionID)
 	if err != nil {
 		return history, "", false, err
 	}
 	next := []historyRecord{snapshot}
-	if summary != "" {
-		next = append(next, historyRecord{
-			row: store.Message{Kind: "summary"},
-			msg: llm.Message{Role: "user", Content: summary},
-		})
-	} else if split.previous != nil {
-		next = append(next, *split.previous)
-	}
+	next = append(next, historyRecord{
+		row: store.Message{Kind: "summary"},
+		msg: llm.Message{Role: "user", Content: summary},
+	})
 	next = append(next, split.retained...)
 	linkRemainingRefs(history, next)
 
@@ -401,9 +427,6 @@ func (e *Engine) compact(ctx context.Context, sessionID string, history []histor
 		}
 	}
 	next, err = e.loadHistory(ctx, sessionID)
-	if summary == "" {
-		summary = "Older turns were removed from the prompt."
-	}
 	return next, summary, true, err
 }
 

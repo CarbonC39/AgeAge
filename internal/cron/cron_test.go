@@ -173,14 +173,68 @@ func TestCronDispatchDeniesApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.WithValue(t.Context(), cronKey{}, true)
-	_, err = Dispatch(ctx, dispatcher, policy.DispatchRequest{Tool: "cron_upsert", Args: `{}`})
+	ctx := policy.WithScheduledRun(t.Context())
+	_, err = dispatcher.Dispatch(ctx, policy.DispatchRequest{Tool: "cron_upsert", Args: `{}`})
 	var envelope *policy.ErrorEnvelope
 	if !errors.As(err, &envelope) || envelope.Category != policy.PermissionDenied {
 		t.Fatalf("unexpected cron dispatch result: %v", err)
 	}
-	_, err = Dispatch(ctx, dispatcher, policy.DispatchRequest{Tool: "approval_test", Args: `{}`})
+	_, err = dispatcher.Dispatch(ctx, policy.DispatchRequest{Tool: "approval_test", Args: `{}`})
 	if !errors.As(err, &envelope) || envelope.Category != policy.ApprovalDenied || !strings.Contains(envelope.Message, "unattended") {
 		t.Fatalf("unexpected approval result: %v", err)
+	}
+}
+
+func TestRunSurvivesBadJob(t *testing.T) {
+	db := openStore(t, t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Now()
+	bad := store.Job{Name: "bad", ScheduleKind: "cron", ScheduleExpr: "invalid", Timezone: "UTC", NextRunAt: now.Add(-time.Second).UnixMilli(), TargetKind: "task", Enabled: true}
+	if _, err := db.CreateJob(ctx, bad); err != nil {
+		t.Fatal(err)
+	}
+	good := store.Job{Name: "good", ScheduleKind: "once", NextRunAt: now.Add(200 * time.Millisecond).UnixMilli(), TargetKind: "task", Enabled: true}
+	if _, err := db.CreateJob(ctx, good); err != nil {
+		t.Fatal(err)
+	}
+	ran := make(chan string, 1)
+	s := NewScheduler(db, func(_ context.Context, j store.Job) (string, error) { ran <- j.Name; return "", nil }, nil)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	select {
+	case name := <-ran:
+		if name != "good" {
+			t.Fatalf("ran %q", name)
+		}
+	case err := <-done:
+		t.Fatalf("scheduler exited: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("healthy job did not run")
+	}
+	cancel()
+	<-done
+}
+
+func TestClaimManualReturnsPersistedFailure(t *testing.T) {
+	database := openStore(t, t.TempDir())
+	executionErr := errors.New("test job failed")
+	scheduler := NewScheduler(database, func(context.Context, store.Job) (string, error) { return "partial output", executionErr }, nil)
+	ctx := WithScope(t.Context(), Scope{RoomID: "room", OwnerID: "owner"})
+	result, err := scheduler.Tools()[1].Execute(ctx, json.RawMessage(`{"name":"failure","after":"30m","task":"Example task"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job store.Job
+	if err := json.Unmarshal([]byte(result.Text), &job); err != nil {
+		t.Fatal(err)
+	}
+	queued, execute, err := scheduler.ClaimManual(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished, err := execute(ctx)
+	if !errors.Is(err, executionErr) || finished.ID != queued.ID || finished.Status != "failed" || finished.ErrorText != executionErr.Error() {
+		t.Fatalf("finished=%+v error=%v", finished, err)
 	}
 }

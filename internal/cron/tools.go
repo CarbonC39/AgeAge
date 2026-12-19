@@ -12,15 +12,10 @@ import (
 )
 
 // Scope carries trusted caller identity supplied by the host.
-type Scope struct {
-	RoomID, ThreadID, OwnerID, SessionID string
-	Admin                                bool
-}
-
-type scopeKey struct{}
+type Scope = policy.CallerScope
 
 func WithScope(ctx context.Context, scope Scope) context.Context {
-	return context.WithValue(ctx, scopeKey{}, scope)
+	return policy.WithCallerScope(ctx, scope)
 }
 
 type cronTool struct {
@@ -40,7 +35,7 @@ func (s *Scheduler) Tools() []policy.Tool {
 	return []policy.Tool{
 		cronTool{s, policy.ToolMeta{Name: "cron_list", Risk: policy.Low, ReadOnly: true, Idempotent: true}, "List scheduled jobs visible to the current caller.", json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"include_paused":{"type":"boolean","default":true}}}`)},
 		cronTool{s, policy.ToolMeta{Name: "cron_upsert", Risk: policy.Medium, Idempotent: true}, "Create or update a scheduled job.", json.RawMessage(`{"type":"object","additionalProperties":false,"required":["name"],"properties":{"id":{"type":"string"},"name":{"type":"string","minLength":1},"schedule":{"type":"string"},"cron":{"type":"string"},"at":{"type":"string"},"after":{"type":"string"},"timezone":{"type":"string","default":"UTC"},"target_type":{"type":"string","enum":["task","workflow"]},"target":{"type":"string","minLength":1},"task":{"type":"string"},"workflow":{"type":"string"},"args":{"type":"object"},"enabled":{"type":"boolean","default":true}},"allOf":[{"oneOf":[{"required":["schedule"]},{"required":["cron"]},{"required":["at"]},{"required":["after"]}]},{"oneOf":[{"required":["target_type","target"]},{"required":["task"]},{"required":["workflow"]}]}]}`)},
-		manageTool{cronTool{s, policy.ToolMeta{Name: "cron_manage", Risk: policy.Medium}, "Pause, resume, remove, or run a scheduled job.", json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id","action"],"properties":{"id":{"type":"string","minLength":1},"action":{"type":"string","enum":["pause","resume","remove","run"]}}}`)}},
+		manageTool{cronTool{s, policy.ToolMeta{Name: "cron_manage", Risk: policy.Medium, Timeout: 15 * time.Minute}, "Pause, resume, remove, or run a scheduled job.", json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id","action"],"properties":{"id":{"type":"string","minLength":1},"action":{"type":"string","enum":["pause","resume","remove","run"]}}}`)}},
 	}
 }
 
@@ -81,7 +76,7 @@ func (t cronTool) Execute(ctx context.Context, raw json.RawMessage) (policy.Tool
 	if InCronContext(ctx) {
 		return policy.ToolResult{}, cronDenied()
 	}
-	scope, ok := ctx.Value(scopeKey{}).(Scope)
+	scope, ok := policy.CallerScopeFromContext(ctx)
 	if !ok || (!scope.Admin && (scope.OwnerID == "" || scope.RoomID == "")) {
 		return policy.ToolResult{}, policy.ErrorEnvelope{Category: policy.PermissionDenied, Message: "A trusted caller scope is required."}
 	}
@@ -100,7 +95,7 @@ func (t cronTool) Execute(ctx context.Context, raw json.RawMessage) (policy.Tool
 		}
 		visible := make([]store.Job, 0)
 		for _, job := range jobs {
-			if scope.canAccess(job) && (job.Enabled || args.IncludePaused == nil || *args.IncludePaused) {
+			if canAccess(scope, job) && (job.Enabled || args.IncludePaused == nil || *args.IncludePaused) {
 				visible = append(visible, job)
 			}
 		}
@@ -332,13 +327,13 @@ func (s *Scheduler) upsert(ctx context.Context, scope Scope, args UpsertRequest)
 	return job, created, nil
 }
 
-func (scope Scope) canAccess(job store.Job) bool {
+func canAccess(scope Scope, job store.Job) bool {
 	return scope.Admin || (scope.RoomID == job.RoomID && scope.OwnerID == job.OwnerID)
 }
 
 func (s *Scheduler) visibleJob(ctx context.Context, scope Scope, id string) (store.Job, error) {
 	job, found, err := s.Store.GetJob(ctx, id)
-	if err == nil && (!found || !scope.canAccess(job)) {
+	if err == nil && (!found || !canAccess(scope, job)) {
 		err = policy.ErrorEnvelope{Category: policy.NotFound, Message: "Job not found."}
 	}
 	return job, err

@@ -18,6 +18,7 @@ import (
 	"ageage/internal/config"
 	"ageage/internal/llm"
 	"ageage/internal/policy"
+	"ageage/internal/sandbox"
 	"ageage/internal/store"
 	"ageage/internal/tools"
 )
@@ -232,19 +233,26 @@ func TestRuntimeKeepsPrefixAndEnvelopeStable(t *testing.T) {
 func TestRuntimeToolOutputBudgetsAndVision(t *testing.T) {
 	storage, session, _ := runtimeStore(t)
 	page := strings.Repeat("r", filePageBytes)
-	raw := "beginning\n" + strings.Repeat("b", 30<<10) + "\nending"
+	raw := "exit_code: 7\nbeginning\n" + strings.Repeat("b", 30<<10) + "\nStandard error:\nending"
+	work := t.TempDir()
+	roots, err := tools.NewRootSet(tools.RootOptions{RW: []string{work}, WorkDir: work})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roots.Close()
+	bash := tools.NewBash(sandbox.Config{Backend: "none"}, roots)
 	image := readTool("mcp__test__image", func(context.Context, json.RawMessage) (policy.ToolResult, error) {
 		return policy.ToolResult{Parts: []policy.ImagePart{{MIMEType: "image/png", Data: []byte("pixels")}}}, nil
 	})
 	catalog := NewPackCatalog(PackCatalogOptions{Store: storage, Always: map[string]Pack{"test": {
-		Tools: []policy.Tool{textTool("file_read", page), textTool("bash", raw), image},
+		Tools: []policy.Tool{textTool("file_read", page), bash, image},
 	}}})
 	var replies []llm.Message
 	e := newTestEngine(t, EngineOptions{
-		Store: storage, Packs: catalog, Policy: policy.Config{Rules: []policy.Rule{{Tool: "bash", Action: policy.Allow}, {Tool: image.Name(), Action: policy.Allow}}},
+		Store: storage, Packs: catalog, Policy: policy.Config{WorkDir: work, RW: []string{work}, Rules: []policy.Rule{{Tool: "bash", Action: policy.Allow}, {Tool: image.Name(), Action: policy.Allow}}},
 		Client: modelFunc(func(_ context.Context, req llm.ChatRequest) (*llm.Response, error) {
 			if len(req.Messages) == 2 {
-				return toolCalls(modelCall("read", "file_read", "{}"), modelCall("archive", "bash", "{}"), modelCall("vision", image.Name(), "{}")), nil
+				return toolCalls(modelCall("read", "file_read", "{}"), modelCall("archive", "bash", `{"command":"printf 'beginning\n'; head -c 30720 /dev/zero | tr '\\000' b; printf ending >&2; exit 7"}`), modelCall("vision", image.Name(), "{}")), nil
 			}
 			for _, message := range req.Messages {
 				if message.Role == "tool" {
@@ -267,7 +275,7 @@ func TestRuntimeToolOutputBudgetsAndVision(t *testing.T) {
 	}
 	preview := replies[1].Content
 	ref := strings.TrimPrefix(attachmentPattern.FindString(preview), attachmentPrefix)
-	if len(preview) > toolInlineBytes || !strings.Contains(preview, "beginning") || !strings.Contains(preview, "ending") || ref == "" {
+	if len(preview) > toolInlineBytes || !strings.Contains(preview, "exit_code: 7\nbeginning") || !strings.Contains(preview, "ending") || ref == "" {
 		t.Fatalf("invalid archived output preview (%d bytes, ref %q)", len(preview), ref)
 	}
 	f, archived, err := storage.OpenStaged(t.Context(), session.ID, ref)
@@ -379,11 +387,8 @@ func insertHistory(t *testing.T, storage *store.Store, session string, records .
 }
 
 func TestSummaryHotPacksSignaturesAndUndo(t *testing.T) {
-	for _, failSummary := range []bool{false, true} {
-		name := "summary"
-		if failSummary {
-			name = "fallback"
-		}
+	for _, name := range []string{"summary", "offline", "length", "over_budget"} {
+		failSummary := name != "summary"
 		t.Run(name, func(t *testing.T) {
 			storage, session, _ := runtimeStore(t)
 			catalog := NewPackCatalog(PackCatalogOptions{Store: storage, MaxOpenPacks: 2, OnDemand: map[string]Pack{
@@ -406,8 +411,13 @@ func TestSummaryHotPacksSignaturesAndUndo(t *testing.T) {
 					strings.Contains(req.Messages[1].Content, "source-two") {
 					t.Fatalf("unexpected summary request: %+v", req)
 				}
-				if failSummary {
+				switch name {
+				case "offline":
 					return nil, errors.New("summary service offline")
+				case "length":
+					short := finalText("Incomplete")
+					short.FinishReason = "length"
+					return short, nil
 				}
 				return finalText(summary), nil
 			})})
@@ -422,6 +432,9 @@ func TestSummaryHotPacksSignaturesAndUndo(t *testing.T) {
 				assistant := historyRecord{row: store.Message{TurnID: turn, Kind: "assistant"}, msg: llm.Message{Role: "assistant", Content: "answer-" + turn}}
 				if i == 0 {
 					assistant.UsedPacks = []string{"cold"}
+					if name == "over_budget" {
+						assistant.msg.Content += strings.Repeat("x", e.contextWindow*5)
+					}
 				}
 				if i == 3 {
 					assistant.UsedPacks = []string{"hot"}
@@ -435,7 +448,11 @@ func TestSummaryHotPacksSignaturesAndUndo(t *testing.T) {
 				}
 			}
 			text, err := e.SummarizeNow(t.Context(), session.ID)
-			if err != nil || text == "" || summaryCalls != 1 {
+			wantCalls := 1
+			if name == "over_budget" {
+				wantCalls = 0
+			}
+			if err != nil || text == "" || summaryCalls != wantCalls {
 				t.Fatalf("summarize output=%q error=%v calls=%d", text, err, summaryCalls)
 			}
 			if !failSummary && text != summary {
@@ -454,7 +471,10 @@ func TestSummaryHotPacksSignaturesAndUndo(t *testing.T) {
 				t.Fatal("compaction broke the retained tool group")
 			}
 			encoded, _ := json.Marshal(projected)
-			if strings.Contains(string(encoded), "source-one") {
+			if failSummary && (!strings.Contains(string(encoded), "[Compaction fallback:") || !strings.Contains(string(encoded), "answer-one")) {
+				t.Fatal("fallback omitted excerpts")
+			}
+			if !failSummary && strings.Contains(string(encoded), "source-one") {
 				t.Fatal("overflow remained in the model prompt")
 			}
 			var users, summaries int
@@ -761,7 +781,7 @@ func TestRuntimePreflightCompactsBeforeCallingMainModel(t *testing.T) {
 	storage, session, _ := runtimeStore(t)
 	insertHistory(t, storage, session.ID, historyRecord{
 		row: store.Message{TurnID: "earlier", Kind: "user_input"},
-		msg: llm.Message{Role: "user", Content: "Earlier work " + strings.Repeat("x", 36000)},
+		msg: llm.Message{Role: "user", Content: "Earlier work " + strings.Repeat("x", 40000)},
 	})
 	summaryCalled := false
 	e := newTestEngine(t, EngineOptions{
@@ -926,5 +946,154 @@ func TestCompactionLinksRetainedArchiveReferences(t *testing.T) {
 	file.Close()
 	if _, err := os.Stat(discard.Path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unreferenced archive still exists: %v", err)
+	}
+}
+
+func TestAppendOnlyHysteresis(t *testing.T) {
+	state := runState{engine: &Engine{contextWindow: 10000}}
+	if changed, err := state.compactPrompt(t.Context(), 8000); changed || err != nil {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+}
+
+func TestSingleTurnCompactionProtectsLatestExchange(t *testing.T) {
+	call := func(id string) llm.Message {
+		return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id}}}
+	}
+	history := []historyRecord{
+		{row: store.Message{TurnID: "active", Kind: "user_input"}, msg: llm.Message{Role: "user", Content: "input"}},
+		{row: store.Message{TurnID: "active"}, msg: call("older")},
+		{row: store.Message{TurnID: "active"}, msg: llm.Message{Role: "tool", ToolCallID: "older", Content: "earlier diagnostic"}},
+		{row: store.Message{TurnID: "active"}, msg: call("latest")},
+		{row: store.Message{TurnID: "active"}, msg: llm.Message{Role: "tool", ToolCallID: "latest", Content: strings.Repeat("x", 12000)}},
+	}
+	if pruned := pruneHistory(history, 950, 1000, 3, nil); pruned.reclaimed != 0 {
+		t.Fatal("active turn was pruned")
+	}
+	split := splitForCompaction(history, 950, 1000, 3, "active", true)
+	if len(split.overflow) != 2 || split.overflow[1].msg.ToolCallID != "older" || len(split.retained) != 3 ||
+		split.retained[0].row.Kind != "user_input" || split.retained[2].msg.ToolCallID != "latest" {
+		t.Fatal("compaction split the active exchange")
+	}
+	if !strings.Contains(fallbackSummary(split), "earlier diagnostic") {
+		t.Fatal("fallback lost the completed exchange")
+	}
+}
+
+func TestTruncationWithLongNoticeArchivesOutput(t *testing.T) {
+	db, session, _ := runtimeStore(t)
+	output := "exit_code: 7\n" + strings.Repeat("stdout\n", 2000) + "stderr"
+	result := truncateResult(t.Context(), db, session.ID, "bash", policy.ToolResult{Text: output}, strings.Repeat("n", toolInlineBytes+1))
+	if len(result.Resources) != 1 {
+		t.Fatalf("archive missing: %v", result.Resources)
+	}
+	file, _, err := db.OpenStaged(t.Context(), session.ID, strings.TrimPrefix(result.Resources[0], attachmentPrefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	if err != nil || string(data) != output {
+		t.Fatalf("archive differs: %v", err)
+	}
+}
+
+func TestEngineClaimsAreIndependent(t *testing.T) {
+	var first, second Engine
+	a, claimed := first.Claim(t.Context(), "shared")
+	if !claimed {
+		t.Fatal("first engine could not claim session")
+	}
+	defer a.Close()
+	b, claimed := second.Claim(t.Context(), "shared")
+	if !claimed {
+		t.Fatal("second engine could not claim session")
+	}
+	defer b.Close()
+	if !first.Stop("shared") || a.Context().Err() == nil || b.Context().Err() != nil {
+		t.Fatal("stopping the first engine affected the wrong run")
+	}
+}
+
+func TestDelegatesRunTogetherWithoutSpendingParentIterations(t *testing.T) {
+	storage, session, _ := runtimeStore(t)
+	catalog := NewPackCatalog(PackCatalogOptions{Store: storage, Always: map[string]Pack{"delegate": {}}})
+	arrived := make(chan struct{}, 2)
+	proceed := make(chan struct{})
+	go func() {
+		for range 2 {
+			select {
+			case <-arrived:
+			case <-t.Context().Done():
+				return
+			}
+		}
+		close(proceed)
+	}()
+	engine := newTestEngine(t, EngineOptions{Store: storage, Packs: catalog,
+		Config: config.Config{Limits: config.LimitsConfig{MaxIterations: 2}},
+		Policy: policy.Config{Rules: []policy.Rule{{Tool: "delegate", Action: policy.Allow}}},
+		Client: modelFunc(func(ctx context.Context, req llm.ChatRequest) (*llm.Response, error) {
+			if strings.HasPrefix(req.Messages[0].Content, "You are a delegated sub-agent") {
+				arrived <- struct{}{}
+				select {
+				case <-proceed:
+					return finalText("child done"), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if req.Messages[len(req.Messages)-1].Role == "tool" {
+				for _, msg := range req.Messages[len(req.Messages)-2:] {
+					if msg.Content != "child done" {
+						t.Errorf("unexpected delegate result %q", msg.Content)
+					}
+				}
+				return finalText("parent done"), nil
+			}
+			return toolCalls(modelCall("one", "delegate", `{"task":"One"}`), modelCall("two", "delegate", `{"task":"Two"}`)), nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result, err := engine.RunTurn(ctx, TurnRequest{SessionID: session.ID, Text: "Delegate twice"})
+	if err != nil || result.Text != "parent done" || result.Iterations != 2 {
+		t.Fatalf("result=%+v, err=%v", result, err)
+	}
+}
+
+func TestWorkflowToolRespectsCallerActiveTools(t *testing.T) {
+	var engine Engine
+	ctx := context.WithValue(t.Context(), toolContextKey{}, &toolContext{run: &runState{}, active: map[string]mountedTool{}})
+	_, err := engine.DispatchWorkflowTool(ctx, policy.DispatchRequest{}, "file_read", "{}")
+	var envelope *policy.ErrorEnvelope
+	if !errors.As(err, &envelope) || envelope.Category != policy.PermissionDenied {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestTerminalDoesNotDuplicateAssistant(t *testing.T) {
+	run := runState{history: []historyRecord{{msg: llm.Message{Role: "assistant", Content: "Already persisted"}}}}
+	if err := run.saveTerminal(t.Context(), "", ErrTruncated); !errors.Is(err, ErrTruncated) || len(run.history) != 1 {
+		t.Fatalf("history=%+v, err=%v", run.history, err)
+	}
+}
+
+func TestPackCatalogDefaultsAndWorkflowNames(t *testing.T) {
+	storage, session, _ := runtimeStore(t)
+	catalog := NewPackCatalog(PackCatalogOptions{Store: storage,
+		Always: map[string]Pack{"base": {}}, OnDemand: map[string]Pack{"one": {}, "two": {}, "three": {}},
+		Workflows: map[string]config.WorkflowMeta{"report": {}},
+	})
+	for name, want := range map[string]string{"base": "already active", "report": "report.star", "workflow:report": "report.star", "one": "Opened", "two": "Opened"} {
+		got, err := catalog.OpenPack(t.Context(), session.ID, name)
+		if err != nil || !strings.Contains(got.Result.Text, want) {
+			t.Fatalf("open %q = %+v, %v", name, got, err)
+		}
+	}
+	_, err := catalog.OpenPack(t.Context(), session.ID, "three")
+	var envelope *policy.ErrorEnvelope
+	if !errors.As(err, &envelope) || envelope.Category != "limit_exceeded" {
+		t.Fatalf("third pack error=%v", err)
 	}
 }

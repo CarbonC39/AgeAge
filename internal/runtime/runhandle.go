@@ -16,6 +16,7 @@ type SteeringInput struct {
 
 // RunHandle owns the ordered inbox and cancellation for one active session run.
 type RunHandle struct {
+	registry  *runRegistry
 	sessionID string
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -33,24 +34,38 @@ type inboxEntry struct {
 	ok    bool
 }
 
-var activeRuns = struct {
+type runRegistry struct {
 	sync.Mutex
 	bySession map[string]*RunHandle
-}{bySession: make(map[string]*RunHandle)}
+}
 
-// Claim returns the existing run if the session already has an owner.
+var standaloneRuns runRegistry
+
 func Claim(ctx context.Context, sessionID string) (*RunHandle, bool) {
-	activeRuns.Lock()
-	defer activeRuns.Unlock()
-	if h := activeRuns.bySession[sessionID]; h != nil {
+	return standaloneRuns.claim(ctx, sessionID)
+}
+func Stop(sessionID string) bool { return standaloneRuns.stop(sessionID) }
+func ActiveCount() int           { return standaloneRuns.count() }
+func (e *Engine) Claim(ctx context.Context, sessionID string) (*RunHandle, bool) {
+	return e.runs.claim(ctx, sessionID)
+}
+
+// claim returns the existing run if the session already has an owner.
+func (r *runRegistry) claim(ctx context.Context, sessionID string) (*RunHandle, bool) {
+	r.Lock()
+	defer r.Unlock()
+	if h := r.bySession[sessionID]; h != nil {
 		return h, false
 	}
 	if sessionID == "" || ctx.Err() != nil {
 		return nil, false
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	h := &RunHandle{sessionID: sessionID, ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	activeRuns.bySession[sessionID] = h
+	if r.bySession == nil {
+		r.bySession = make(map[string]*RunHandle)
+	}
+	h := &RunHandle{registry: r, sessionID: sessionID, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	r.bySession[sessionID] = h
 	return h, true
 }
 
@@ -161,19 +176,20 @@ func (h *RunHandle) Cancel() {
 // Close releases the session only after its owner has finished writing history.
 func (h *RunHandle) Close() {
 	h.Cancel()
-	activeRuns.Lock()
-	defer activeRuns.Unlock()
+	r := h.registry
+	r.Lock()
+	defer r.Unlock()
 	if !h.closed {
 		h.closed = true
-		delete(activeRuns.bySession, h.sessionID)
+		delete(r.bySession, h.sessionID)
 		close(h.done)
 	}
 }
 
-func Stop(sessionID string) bool {
-	activeRuns.Lock()
-	h := activeRuns.bySession[sessionID]
-	activeRuns.Unlock()
+func (r *runRegistry) stop(sessionID string) bool {
+	r.Lock()
+	h := r.bySession[sessionID]
+	r.Unlock()
 	if h == nil {
 		return false
 	}
@@ -181,8 +197,8 @@ func Stop(sessionID string) bool {
 	return true
 }
 
-func ActiveCount() int {
-	activeRuns.Lock()
-	defer activeRuns.Unlock()
-	return len(activeRuns.bySession)
+func (r *runRegistry) count() int {
+	r.Lock()
+	defer r.Unlock()
+	return len(r.bySession)
 }

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"ageage/internal/llm"
@@ -76,8 +77,8 @@ func truncateResult(ctx context.Context, storage *store.Store, sessionID, tool s
 		}
 	}
 	const gap = "\n[... output omitted ...]\n"
-	head := truncateUTF8(result.Text, toolHeadBytes-len(prefix))
-	tail := len(result.Text) - (toolInlineBytes - len(prefix) - len(head) - len(gap) - len(notice))
+	head := truncateUTF8(result.Text, max(0, toolHeadBytes-len(prefix)))
+	tail := len(result.Text) - max(0, toolInlineBytes-len(prefix)-len(head)-len(gap)-len(notice))
 	for tail < len(result.Text) && !utf8.RuneStart(result.Text[tail]) {
 		tail++
 	}
@@ -86,6 +87,7 @@ func truncateResult(ctx context.Context, storage *store.Store, sessionID, tool s
 }
 
 type visionGuard struct {
+	mu             sync.Mutex
 	enabled        bool
 	maxImageBytes  int64
 	remainingBytes int64
@@ -99,12 +101,14 @@ func newVisionGuard(enabled bool, perImage, perTurn int64) *visionGuard {
 	if perTurn <= 0 {
 		perTurn = 40 << 20
 	}
-	return &visionGuard{enabled, perImage, perTurn, maxTurnImages}
+	return &visionGuard{enabled: enabled, maxImageBytes: perImage, remainingBytes: perTurn, remainingCount: maxTurnImages}
 }
 
 // take accounts for decoded bytes before accepting inline data. Remote URLs
 // cannot be accepted because their decoded size is unknown.
 func (g *visionGuard) take(image policy.ImagePart) ([]byte, string, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if !g.enabled {
 		return nil, "", visionOffNotice
 	}

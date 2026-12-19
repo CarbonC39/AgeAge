@@ -48,6 +48,7 @@ type application struct {
 	slots          chan struct{}
 
 	stateMu   sync.Mutex
+	retiring  map[*snapshot]struct{}
 	active    atomic.Pointer[snapshot]
 	draining  atomic.Bool
 	workers   sync.WaitGroup
@@ -91,9 +92,10 @@ func RunDaemon(ctx context.Context, opts Options) (err error) {
 	}
 	logger := opts.Logger
 	if logger == nil {
-		logger = slog.Default()
+		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
 	a.log = slog.New(redactHandler{next: logger.Handler(), secrets: &a.secrets})
+	slog.SetDefault(a.log)
 	a.vault, err = openVault(paths)
 	if err != nil {
 		return err
@@ -153,17 +155,21 @@ func RunDaemon(ctx context.Context, opts Options) (err error) {
 	a.stateMu.Lock()
 	a.draining.Store(true)
 	server.SetDraining()
+	a.approvals.SetApproverUsers(nil)
 	a.stateMu.Unlock()
 	cancel()
-	a.approvals.SetApproverUsers(nil)
 	shutdown, finish := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer finish()
 
 	if a.matrix != nil {
 		err = errors.Join(err, a.matrix.Close(shutdown))
 	}
-	err = errors.Join(err, waitGroup(shutdown, &a.workers))
+	workerErr := waitGroup(shutdown, &a.workers)
+	err = errors.Join(err, workerErr)
 	a.retire(a.active.Load())
+	if workerErr != nil {
+		err = errors.Join(err, a.forceCloseProcesses())
+	}
 	err = errors.Join(err, waitGroup(shutdown, &a.cleanup))
 	err = errors.Join(err, server.Shutdown(shutdown))
 	return err
@@ -249,4 +255,30 @@ func positive(value, fallback int) int {
 		return value
 	}
 	return fallback
+}
+
+func (a *application) forceCloseProcesses() error {
+	a.stateMu.Lock()
+	snapshots := make([]*snapshot, 0, len(a.retiring))
+	for s := range a.retiring {
+		snapshots = append(snapshots, s)
+	}
+	a.stateMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, len(snapshots))
+	for _, s := range snapshots {
+		go func() { done <- s.closeProcesses() }()
+	}
+	var err error
+	for range snapshots {
+		select {
+		case closeErr := <-done:
+			err = errors.Join(err, closeErr)
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
 }

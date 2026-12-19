@@ -38,9 +38,8 @@ func (a *application) newMatrix(ctx context.Context) (*matrix.Engine, error) {
 		return nil, err
 	}
 	cb := matrixCallbacks{a}
-	network := &tools.NetworkPolicy{}
 	return matrix.NewEngine(a.ctx, matrix.EngineOptions{Config: a.matrixIdentity, Multimodal: a.active.Load().cfg.Multimodal,
-		Store: a.db, Runtime: cb, Approvals: cb, AskUser: cb, ValidateURL: network.ValidateURL, Logger: a.log,
+		Store: a.db, Runtime: cb, Approvals: cb, AskUser: cb, Logger: a.log,
 		AccountKey: a.matrixIdentity.Homeserver + "|" + a.matrixIdentity.UserID})
 }
 
@@ -96,15 +95,28 @@ func (a *application) sendApproval(ctx context.Context, req policy.ApprovalReque
 		req.RunID+req.RequestID, matrix.FormatApprovalCard(card))
 }
 
+func (cb matrixCallbacks) HasPendingApproval(room, thread, session string) bool {
+	return cb.approvals.HasPending(room, thread, session)
+}
+
 func (cb matrixCallbacks) ResolveReply(room, thread, session, sender, replyTo, text string) (bool, string) {
+	words := strings.Fields(strings.ToLower(text))
+	if !cb.approvals.IsApprover(sender) || !cb.approvals.HasPending(room, thread, session) || !slices.ContainsFunc(words, func(word string) bool {
+		return word == "y" || word == "n" || word == "a"
+	}) || len(words) > 2 || (len(words) == 2 && !slices.ContainsFunc(words, func(word string) bool { return strings.HasPrefix(word, "#") })) {
+		return false, ""
+	}
 	err := cb.approvals.Resolve(policy.ApprovalReply{RoomID: room, ThreadID: thread, SessionID: session,
 		SenderID: sender, ReplyToEventID: replyTo, Body: text})
 	if err == nil {
 		return true, ""
 	}
 	var envelope *policy.ErrorEnvelope
-	if errors.As(err, &envelope) && envelope.Hint != "" {
-		return true, envelope.Hint
+	if errors.As(err, &envelope) {
+		if envelope.Hint != "" {
+			return true, envelope.Hint
+		}
+		return true, envelope.Message
 	}
 	return false, ""
 }
@@ -233,19 +245,34 @@ func (cb matrixCallbacks) RetrySession(ctx context.Context, input matrix.TurnInp
 	return cb.turn(ctx, input, true)
 }
 
+func roomContextEntries(events []store.RoomLogEvent, before int64) []runtime.RoomContextEntry {
+	entries := make([]runtime.RoomContextEntry, 0, len(events))
+	for _, event := range slices.Backward(events) {
+		if (before > 0 && event.IngestSeq >= before) || event.Redacted {
+			continue
+		}
+		entries = append(entries, runtime.RoomContextEntry{Timestamp: time.UnixMilli(event.OriginTS).Format(time.RFC3339),
+			SenderID: event.SenderID, SenderName: event.SenderName, TrustRole: event.TrustRole, Body: event.Body})
+	}
+	return entries
+}
+
 func (cb matrixCallbacks) turn(ctx context.Context, input matrix.TurnInput, retry bool) (matrix.TurnOutput, error) {
 	ctx, done, err := cb.requestContext(ctx)
 	if err != nil {
 		return matrix.TurnOutput{}, err
 	}
 	defer done()
-	s, release := cb.lease()
+	s, release, err := cb.lease()
+	if err != nil {
+		return matrix.TurnOutput{}, err
+	}
 	defer release()
 	req := policy.DispatchRequest{RoomID: input.RoomID, ThreadID: input.ThreadID, SessionID: input.SessionID,
 		RunID: uuid.NewString(), ApproverID: input.SenderID}
 	users := s.cfg.Matrix.ApproverUsers
-	if !slices.Contains(users, req.ApproverID) && len(users) > 0 {
-		req.ApproverID = users[0]
+	if !slices.Contains(users, req.ApproverID) {
+		req.ApproverID = ""
 	}
 	scope := &executionScope{dispatch: req, requester: input.SenderID, replyTo: input.EventID, matrix: true, attachments: input.Attachments}
 	ctx = withRunScope(ctx, scope)
@@ -270,13 +297,7 @@ func (cb matrixCallbacks) turn(ctx context.Context, input matrix.TurnInput, retr
 			clearedAfter = sess.ClearedAfterIngestSeq
 		}
 		if events, queryErr := cb.db.QueryRoomLog(ctx, input.RoomID, input.ThreadID, "", "", clearedAfter, 20); queryErr == nil {
-			for _, event := range events {
-				if event.IngestSeq >= input.IngestSeq || event.Redacted {
-					continue
-				}
-				contextData.RoomLog = append(contextData.RoomLog, runtime.RoomContextEntry{Timestamp: time.UnixMilli(event.OriginTS).Format(time.RFC3339),
-					SenderID: event.SenderID, SenderName: event.SenderName, TrustRole: event.TrustRole, Body: event.Body})
-			}
+			contextData.RoomLog = roomContextEntries(events, input.IngestSeq)
 		}
 		out, runErr := s.runtime.RunTurn(ctx, runtime.TurnRequest{SessionID: input.SessionID, EventID: input.EventID,
 			Text: input.Text, Context: contextData, Attachments: input.Attachments, ApproverID: req.ApproverID,
@@ -310,7 +331,14 @@ func progressCallbacks(send func(matrix.ProgressEvent), scrub func(string) strin
 
 func (cb matrixCallbacks) StopSession(id string) bool {
 	cb.approvals.RevokeForSession(id)
-	return runtime.Stop(id)
+	cb.stateMu.Lock()
+	defer cb.stateMu.Unlock()
+	s := cb.active.Load()
+	stopped := s != nil && s.runtime.Stop(id)
+	for retired := range cb.retiring {
+		stopped = retired.runtime.Stop(id) || stopped
+	}
+	return stopped
 }
 
 func (cb matrixCallbacks) SummarizeSession(ctx context.Context, id string) (string, error) {
@@ -319,7 +347,10 @@ func (cb matrixCallbacks) SummarizeSession(ctx context.Context, id string) (stri
 		return "", err
 	}
 	defer done()
-	s, release := cb.lease()
+	s, release, err := cb.lease()
+	if err != nil {
+		return "", err
+	}
 	defer release()
 	text, err := s.runtime.SummarizeNow(ctx, id)
 	return cb.secrets.scrub(text), err
@@ -387,7 +418,7 @@ func (a *application) runLocalWorkflow(ctx context.Context, s *snapshot, name, s
 
 func (a *application) executeWorkflow(ctx context.Context, s *snapshot, name string, source []byte, args string) (string, error) {
 	scope := runScope(ctx)
-	handle, claimed := runtime.Claim(ctx, scope.dispatch.SessionID)
+	handle, claimed := s.runtime.Claim(ctx, scope.dispatch.SessionID)
 	if !claimed {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -415,7 +446,7 @@ func (a *application) executeWorkflow(ctx context.Context, s *snapshot, name str
 	if err := save(ctx, "user", "resource", "Workflow "+name+"\n"+input, scope.replyTo, refs); err != nil {
 		return "", err
 	}
-	text, err := s.workflowEng.RunSource(ctx, name, source, input, workflow.Limits{})
+	text, err := s.workflowEng.RunSource(ctx, name, source, input, workflowLimits(s.cfg))
 	terminal := text
 	if err != nil {
 		switch {

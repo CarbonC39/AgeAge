@@ -106,7 +106,10 @@ func (h controlHandler) Run(ctx context.Context, req ctl.RunRequest) (any, error
 		return nil, apiError(429, "busy", "The concurrent run limit has been reached.", true)
 	}
 	started := time.Now()
-	s, release := h.lease()
+	s, release, err := h.lease()
+	if err != nil {
+		return nil, err
+	}
 	defer release()
 	ctx, cancel := context.WithTimeout(ctx, seconds(positive(s.cfg.Limits.RunTimeoutSec, 300)))
 	defer cancel()

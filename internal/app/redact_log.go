@@ -13,7 +13,7 @@ import (
 
 const redacted = "[REDACTED]"
 
-var authValue = regexp.MustCompile(`(?im)(["']?(?:proxy-)?authorization["']?[ 	]*[:=][ 	]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,;]+)|\bbearer[ 	]+[^\s,;]+)`)
+var authValue = regexp.MustCompile(`(?im)(["']?(?:proxy-)?authorization["']?[ 	]*[:=][ 	]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,;]+)|\bbearer[ 	]+[A-Za-z0-9._~+/=-]{8,})`)
 
 type secretSet struct {
 	mu       sync.Mutex
@@ -30,7 +30,7 @@ func (s *secretSet) add(values ...string) {
 	}
 	changed := false
 	for _, value := range values {
-		if value != "" && !s.values[value] {
+		if len(value) >= 8 && !s.values[value] {
 			s.values[value], changed = true, true
 		}
 	}
@@ -97,7 +97,8 @@ func (h redactHandler) cleanAttrs(attrs []slog.Attr) []slog.Attr {
 }
 
 func (h redactHandler) cleanAttr(attr slog.Attr) slog.Attr {
-	if strings.EqualFold(attr.Key, "authorization") || strings.EqualFold(attr.Key, "proxy-authorization") {
+	switch strings.ToLower(attr.Key) {
+	case "authorization", "proxy-authorization", "api_key", "x-api-key", "access_token", "token", "secret", "password":
 		return slog.String(attr.Key, redacted)
 	}
 	attr.Key = h.secrets.scrub(attr.Key)

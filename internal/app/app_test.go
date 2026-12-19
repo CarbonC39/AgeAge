@@ -22,10 +22,13 @@ import (
 	"ageage/internal/config"
 	"ageage/internal/creds"
 	"ageage/internal/ctl"
+	"ageage/internal/llm"
 	"ageage/internal/matrix"
+	"ageage/internal/mcp"
 	"ageage/internal/policy"
 	"ageage/internal/store"
 	"ageage/internal/tools"
+	"ageage/internal/workflow"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
@@ -129,6 +132,7 @@ api_key = "env:AGEAGE_TEST_MODEL_KEY"
 always = ["fs", "send_file"]
 [sandbox]
 backend = "none"
+network = "allow"
 rw = [%q]
 [[permissions]]
 match = {tool = "file_write"}
@@ -387,8 +391,13 @@ func TestMatrixBridges(t *testing.T) {
 	if handled, _ := cb.ResolveReply(room, thread, session.ID, requester, card, "y"); handled {
 		t.Fatal("non-approver resolved approval")
 	}
-	if handled, _ := cb.ResolveReply(room, thread, session.ID, approver, "$other", "y"); handled {
-		t.Fatal("reply to a different card resolved approval")
+	if handled, feedback := cb.ResolveReply(room, thread, session.ID, approver, "$other", "y"); !handled || feedback == "" {
+		t.Fatal("rejected reply was not consumed with feedback")
+	}
+	for _, reply := range []string{"a", "y #BAD"} {
+		if handled, feedback := cb.ResolveReply(room, thread, session.ID, approver, card, reply); !handled || feedback == "" {
+			t.Fatalf("rejected reply %q was not consumed with feedback", reply)
+		}
 	}
 	if handled, _ := cb.ResolveReply(room, thread, session.ID, approver, card, "y"); !handled {
 		t.Fatal("authorized reply did not resolve the approval")
@@ -453,7 +462,8 @@ func TestLogRedaction(t *testing.T) {
 	var output bytes.Buffer
 	logger := slog.New(redactHandler{next: slog.NewJSONHandler(&output, nil), secrets: &a.secrets})
 	bound := logger.With("bound", "rotated-secret").WithGroup("request")
-	a.secrets.add("rotated-secret")
+	a.secrets.add("rotated-secret", "of")
+	bound.Warn("bearer of bad news", "password", "short-key")
 	bound.Warn("failed with model-secret and vault-secret", "error", errors.New("received matrix-secret"),
 		slog.Group("extra", "search", "search-secret", "Authorization", "Basic unknown-token"),
 		"header", "Bearer unregistered-token")
@@ -462,7 +472,179 @@ func TestLogRedaction(t *testing.T) {
 			t.Error("log contained a secret")
 		}
 	}
+	if !strings.Contains(output.String(), "bearer of bad news") || strings.Contains(output.String(), "short-key") {
+		t.Fatalf("incorrect prose or sensitive attribute handling: %s", output.String())
+	}
 	if !strings.Contains(output.String(), redacted) {
 		t.Fatal("redaction marker missing")
+	}
+}
+
+func TestRoomContextEntriesNewestLast(t *testing.T) {
+	events := []store.RoomLogEvent{
+		{IngestSeq: 5, Body: "newest"},
+		{IngestSeq: 4, Body: "redacted", Redacted: true},
+		{IngestSeq: 3, Body: "middle"},
+		{IngestSeq: 2, Body: "oldest"},
+	}
+	for _, before := range []int64{0, 5} {
+		entries := roomContextEntries(events, before)
+		if len(entries) < 2 || entries[0].Body != "oldest" || entries[1].Body != "middle" {
+			t.Fatalf("before %d: %+v", before, entries)
+		}
+		if before == 0 && (len(entries) != 3 || entries[2].Body != "newest") {
+			t.Fatalf("missing newest: %+v", entries)
+		}
+		if before == 5 && len(entries) != 2 {
+			t.Fatalf("included triggering event: %+v", entries)
+		}
+	}
+}
+
+func TestWireVaultCredentialsAndMemoryPreload(t *testing.T) {
+	paths := testPaths(t)
+	_, err := creds.EnsureKey(paths.MasterKeyFile(), paths.CredentialsFile())
+	must(t, err)
+	vault, err := openVault(paths)
+	must(t, err)
+	must(t, vault.SetWithMetadata("search", "test-key", creds.Metadata{AllowedTools: []string{"web_search"}, AllowedHosts: []string{"api.search.brave.com"}}))
+	db, err := store.Open(paths.DBFile(), paths.StagedDir())
+	must(t, err)
+	defer db.Close()
+	app := &application{paths: paths, db: db, vault: vault}
+	cfg := &config.Config{LLM: config.LLMConfig{Provider: "openai", Model: "test-model"}}
+	cfg.Memory.Preload = true
+	cfg.WebSearch.Backend = "brave"
+	s := &snapshot{cfg: cfg, ext: &config.ExtSnapshot{}, version: 1}
+	defer s.close()
+	must(t, app.wire(s, nil))
+	packs := app.builtinPacks(s, nil)
+	for _, tool := range packs["memory"].Tools {
+		if tool.Name() == "memory_read" {
+			t.Fatal("preload exposed memory_read")
+		}
+	}
+	search := packs["web"].Tools[0].(policy.ActionClassifier)
+	info, err := search.ClassifyAction(json.RawMessage(`{"query":"test","api_key":"{{cred:search}}"}`))
+	must(t, err)
+	rule := policy.CredentialRule{Tool: "web_search", ActionKey: "web_search/" + info.ActionKey, CanonicalScope: info.CanonicalScope, Field: "api_key", Name: "search"}
+	if !s.policyCfg.AuthorizeCredential(rule) {
+		t.Fatal("credential was not authorized for its configured search endpoint")
+	}
+	if value, err := s.policyCfg.LookupCredential(t.Context(), rule.Name); err != nil || value != "test-key" {
+		t.Fatalf("vault lookup failed: %v", err)
+	}
+	wrongTarget, wrongTool := rule, rule
+	wrongTarget.CanonicalScope = "https://elsewhere.example"
+	wrongTool.Tool = "bash"
+	if s.policyCfg.AuthorizeCredential(wrongTarget) || s.policyCfg.AuthorizeCredential(wrongTool) {
+		t.Fatal("credential escaped its configured scope")
+	}
+	if names := KnownTools(); !names["browser_action"] || !names["browser_content"] || names["browser_act"] || names["browser_snapshot"] {
+		t.Fatal("browser tool names do not match the registered tools")
+	}
+}
+
+func TestCheckConfigValidatesLocalPolicyAndMCP(t *testing.T) {
+	fakeSearchExecutables(t)
+	paths := testPaths(t)
+	base := `
+[sandbox]
+backend = "none"
+network = "allow"
+`
+	for _, tc := range []struct{ config, want string }{
+		{`
+[[permissions]]
+match = {path = "/work/["}
+action = "deny"
+`, "invalid glob"},
+		{`
+[mcp.servers.local]
+command = " "
+`, "MCP server name and command"},
+	} {
+		writeFile(t, paths.ConfigFile(), base+tc.config)
+		if err := CheckConfig(t.Context(), paths); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("wanted %q, got %v", tc.want, err)
+		}
+	}
+}
+
+func TestNetworkAndMultimodalChangesInvalidatePolicy(t *testing.T) {
+	for name, change := range map[string]func(*config.Config){
+		"search allowed": func(c *config.Config) { c.WebSearch.AllowedDomains = []string{"example.org"} },
+		"search blocked": func(c *config.Config) { c.WebSearch.BlockedDomains = []string{"example.org"} },
+		"fetch":          func(c *config.Config) { c.WebFetch.AllowedDomains = []string{"example.org"} },
+		"browser":        func(c *config.Config) { c.Browser.AllowedDomains = []string{"example.org"} },
+		"multimodal":     func(c *config.Config) { c.Multimodal.Vision = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var old, next config.Config
+			change(&next)
+			if !policyChanged(&old, &next) {
+				t.Fatal("policy version would be reused")
+			}
+		})
+	}
+}
+
+func TestPublishRejectsReloadDuringDrain(t *testing.T) {
+	a := &application{}
+	a.draining.Store(true)
+	if _, ok := a.publish(&snapshot{}); ok || a.active.Load() != nil {
+		t.Fatal("published policy during shutdown")
+	}
+}
+
+func TestForceCloseProcessesWhileSnapshotIsLeased(t *testing.T) {
+	manager, err := mcp.NewManager([]mcp.ServerConfig{{Name: "local", Command: "unused"}})
+	must(t, err)
+	a := &application{log: slog.New(slog.DiscardHandler)}
+	s := &snapshot{mcpMgr: manager}
+	s.users.Add(1)
+	defer func() { s.users.Done(); a.cleanup.Wait() }()
+	a.retire(s)
+	must(t, a.forceCloseProcesses())
+	if _, err := manager.OpenServer(t.Context(), "local"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("leased snapshot accepted a new MCP process: %v", err)
+	}
+}
+
+func TestWorkflowTierUsesConfiguredEndpointAndModelOptions(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var request llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		if r.Header.Get("Authorization") != "Bearer tier-secret" || request.Model != "tier-model" ||
+			request.Temperature == nil || *request.Temperature != 0.25 || request.MaxTokens != 64 {
+			t.Errorf("unexpected tier request: %+v", request)
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"tier reply"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	base := llm.Config{Provider: llm.ProviderOpenAI, Model: "base-model"}
+	baseClient, err := llm.NewClient(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	temperature := 0.25
+	s := &snapshot{llmClient: baseClient, usage: &llm.UsageTracker{}, cfg: &config.Config{
+		LLM: config.LLMConfig{Model: "base-model", Tiers: map[string]config.ModelConfig{
+			"fast": {Provider: "gemini", BaseURL: server.URL, APIKey: "tier-secret", Temperature: &temperature, MaxTokens: 64, Model: "tier-model"},
+		}},
+	}}
+	engine := (&application{}).workflowHost(s, base, map[string]string{"llm.tiers.fast.api_key": "tier-secret"})
+	source := []byte("def run(input):\n    return llm(input, tier=\"fast\")\n")
+	got, err := engine.RunSource(t.Context(), "tier.star", source, "test", workflow.Limits{MaxTokens: 128})
+	if err != nil || got != "tier reply" || calls.Load() != 1 {
+		t.Fatalf("reply=%q error=%v calls=%d", got, err, calls.Load())
+	}
+	_, err = engine.RunSource(t.Context(), "tier.star", source, "test", workflow.Limits{MaxTokens: 1})
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("token budget error=%v calls=%d", err, calls.Load())
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"ageage/internal/matrix"
-	"ageage/internal/runtime"
 )
 
 type StatusResult struct {
@@ -102,7 +101,10 @@ func (h controlHandler) Status(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	defer done()
-	s, release := h.lease()
+	s, release, err := h.lease()
+	if err != nil {
+		return nil, err
+	}
 	defer release()
 	ratio, _ := s.usage.CacheHitRatio()
 	status := StatusResult{Instance: h.paths.Instance, Version: Version, PID: os.Getpid(), StartedAt: h.started,
@@ -111,7 +113,7 @@ func (h controlHandler) Status(ctx context.Context) (any, error) {
 		LLM: LLMStatus{s.cfg.LLM.Provider, h.secrets.scrub(s.cfg.LLM.Model), positive(s.cfg.LLM.ContextWindow, 131072),
 			s.usage.LastPromptTokens(), ratio},
 		Matrix:  MatrixStatus{Enabled: h.matrix != nil, UserID: h.secrets.scrub(h.matrixIdentity.UserID), EncryptedRoomsBlocked: []string{}},
-		Runtime: RuntimeStatus{ActiveRuns: runtime.ActiveCount(), PendingApprovals: h.approvals.PendingCount()},
+		Runtime: RuntimeStatus{ActiveRuns: s.runtime.ActiveCount(), PendingApprovals: h.approvals.PendingCount()},
 		Storage: StorageStatus{DBBytes: fileSize(h.paths.DBFile()) + fileSize(h.paths.DBFile()+"-wal"),
 			StagedQuotaBytes: s.cfg.Storage.StagedMaxBytes, MemoryBytes: fileSize(h.paths.MemoryFile())},
 		Tools: ToolsStatus{Always: append([]string{}, s.cfg.Tools.Always...), OnDemand: append([]string{}, s.cfg.Tools.OnDemand...)},

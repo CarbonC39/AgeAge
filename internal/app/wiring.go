@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"ageage/internal/browser"
@@ -29,12 +30,12 @@ var packTools = map[string][]string{
 	"bash":      {"bash"},
 	"web":       {"web_search", "web_fetch"},
 	"send_file": {"send_file"},
-	"memory":    {"memory_read", "memory_write", "context_update", "chat_history"},
+	"memory":    {"memory_read", "memory_write", "chat_history"},
 	"interact":  {"ask_user", "update_todos"},
 	"cron":      {"cron_list", "cron_upsert", "cron_manage"},
 	"workflow":  {"workflow_list", "workflow_check", "workflow_run"},
 	"delegate":  {"delegate"},
-	"browser":   {"browser_navigate", "browser_snapshot", "browser_act", "browser_screenshot"},
+	"browser":   {"browser_navigate", "browser_action", "browser_content", "browser_screenshot"},
 }
 
 func KnownTools() map[string]bool {
@@ -115,50 +116,44 @@ func (a *application) wire(s *snapshot, secrets map[string]string) (err error) {
 			return err
 		}
 	}
-	protected := []string{a.paths.DBFile(), a.paths.DBFile() + "-wal", a.paths.DBFile() + "-shm",
-		a.paths.DBFile() + "-journal", a.paths.StagedDir(), a.paths.RuntimeDir, a.paths.MasterKeyFile(), a.paths.CredentialsFile()}
-	workDir := toolWorkDir(a.paths, cfg)
-	s.roots, err = tools.NewRootSet(tools.RootOptions{RO: cfg.Sandbox.RO, RW: cfg.Sandbox.RW,
-		WorkDir: workDir, ConfigDir: a.paths.ConfigDir, ProtectedPaths: protected})
-	if err != nil {
+	if err := a.wireBoundaries(s, secrets); err != nil {
 		return err
 	}
-	s.policyCfg = policy.Config{PolicyVersion: a.policyVersion(s), RO: cfg.Sandbox.RO, RW: cfg.Sandbox.RW,
-		WorkDir: workDir, ConfigDir: a.paths.ConfigDir, ProtectedPaths: protected,
-		ParseArgs: llm.ParseArgs, Scrub: a.secrets.scrub, Approvals: a.approvals,
-		SendApproval: a.sendApproval, VirtualRead: tools.IsVirtualDoc}
+	if a.vault != nil {
+		s.policyCfg.AuthorizeCredential = func(rule policy.CredentialRule) bool {
+			if rule.Tool != "web_search" || rule.ActionKey != "web_search/search" || rule.Field != "api_key" {
+				return false
+			}
+			target, err := url.Parse(rule.CanonicalScope)
+			if err != nil || target.Scheme != "https" || target.Hostname() == "" {
+				return false
+			}
+			meta, ok := a.vault.Metadata(rule.Name)
+			return ok && slices.Contains(meta.AllowedTools, rule.Tool) &&
+				slices.ContainsFunc(meta.AllowedHosts, func(host string) bool { return strings.EqualFold(host, target.Hostname()) })
+		}
+		s.policyCfg.LookupCredential = func(_ context.Context, name string) (string, error) {
+			value, ok := a.vault.Get(name)
+			if !ok {
+				return "", errors.New("credential not found")
+			}
+			return value, nil
+		}
+	}
 	s.policyCfg.IsCurrent = func() bool {
 		current := a.active.Load()
-		return current != nil && current.policyCfg.PolicyVersion == s.policyCfg.PolicyVersion
-	}
-	for _, rule := range cfg.Permissions {
-		s.policyCfg.Rules = append(s.policyCfg.Rules, policy.Rule{Tool: rule.Match.Tool, Risk: rule.Match.Risk, Path: rule.Match.Path,
-			Command: rule.Match.Command, ReadOnly: rule.Match.ReadOnly, Action: policy.Action(rule.Action)})
-	}
-	// HTTP tools enforce the public network policy. Sandbox network settings govern bash.
-	var mcpServers []mcp.ServerConfig
-	for name, cfg := range cfg.MCP.Servers {
-		env := make(map[string]string, len(cfg.Env))
-		for key := range cfg.Env {
-			env[key] = secrets["mcp.servers."+name+".env."+key]
-		}
-		mcpServers = append(mcpServers, mcp.ServerConfig{Name: name, Command: cfg.Command, Args: cfg.Args,
-			Env: env, Trusted: cfg.Trusted, Timeout: seconds(cfg.TimeoutSec)})
-	}
-	s.mcpMgr, err = mcp.NewManager(mcpServers)
-	if err != nil {
-		return err
+		return !a.draining.Load() && current != nil && current.policyCfg.PolicyVersion == s.policyCfg.PolicyVersion
 	}
 
 	s.browser = browser.New(browser.Config{Headless: cfg.Browser.Headless, BinaryPath: cfg.Browser.Binary,
 		Timeout: seconds(cfg.Browser.TimeoutSec), IdleTTL: seconds(cfg.Browser.IdleTimeoutSec),
-		ValidateURL: tools.NewNetworkPolicy(cfg.Browser.AllowedDomains, nil).ValidateURL})
+		Network: tools.NewNetworkPolicy(cfg.Browser.AllowedDomains, nil)})
 
 	s.workflowSources = make(map[string][]byte, len(s.ext.Workflows))
 	for name, wf := range s.ext.Workflows {
 		s.workflowSources[name] = []byte(wf.Source)
 	}
-	s.workflowEng = a.workflowHost(s)
+	s.workflowEng = a.workflowHost(s, llmCfg, secrets)
 	builtin := a.builtinPacks(s, secrets)
 	always, onDemand := make(map[string]runtime.Pack), make(map[string]runtime.Pack)
 	for _, name := range cfg.Tools.Always {
@@ -175,10 +170,8 @@ func (a *application) wire(s *snapshot, secrets map[string]string) (err error) {
 
 	s.packs = runtime.NewPackCatalog(runtime.PackCatalogOptions{Store: a.db, Always: always, OnDemand: onDemand,
 		Skills: s.ext.Skills, Workflows: s.ext.Workflows, MaxOpenPacks: cfg.Tools.MaxOpenPacks})
-	runCfg := *cfg
-	runCfg.Sandbox.Network = "allow"
 	s.runtime, err = runtime.NewEngine(runtime.EngineOptions{Store: a.db, Client: s.llmClient,
-		SummaryClient: s.summaryClient, Config: runCfg, Policy: s.policyCfg, Packs: s.packs,
+		SummaryClient: s.summaryClient, Config: *cfg, Policy: s.policyCfg, Packs: s.packs,
 		MemoryPath: a.paths.MemoryFile(), Usage: s.usage,
 		Prompt: runtime.PromptSnapshot{Soul: s.ext.Soul, Agent: s.ext.Agent, InstanceName: a.paths.Instance,
 			DocsNames: docs.Names(), SandboxSummary: cfg.Sandbox.Backend + " (network=" + cfg.Sandbox.Network + ")"}})
@@ -215,9 +208,9 @@ func (a *application) builtinPacks(s *snapshot, secrets map[string]string) map[s
 			endpoint = search.SearXNGURL
 		}
 	}
-	memory := tools.NewMemoryTools(tools.MemoryOptions{DataDir: a.paths.DataDir, Store: a.db,
+	memory := tools.NewMemoryTools(tools.MemoryOptions{Preload: cfg.Memory.Preload, DataDir: a.paths.DataDir, Store: a.db,
 		MaxBytes: cfg.Memory.MaxBytes, ContextMaxChars: cfg.Memory.ContextMaxChars, Mutex: &a.memoryMu})
-	memory = append(memory, tools.NewContextUpdate(memory[0]), tools.NewChatHistory(a.db))
+	memory = append(memory, tools.NewChatHistory(a.db))
 	return map[string]runtime.Pack{
 		"fs": {Description: "Read, edit, and search mounted files.", Tools: []policy.Tool{
 			tools.NewFileRead(tools.FileReadOptions{Roots: s.roots, Store: a.db, Converter: converter,
@@ -235,13 +228,37 @@ func (a *application) builtinPacks(s *snapshot, secrets map[string]string) map[s
 		"memory":   {Description: "Manage memory and inspect conversation history.", Tools: memory},
 		"interact": {Description: "Ask for input and update the current plan.", Tools: []policy.Tool{tools.NewAskUser(a.askUser)}},
 		"cron":     {Description: "Manage scheduled jobs.", Tools: a.scheduler.Tools()},
-		"workflow": {Description: "Check and run Starlark workflows.", Tools: s.workflowEng.SnapshotTools(s.workflowSources, knownWorkflowTools(cfg), workflow.Limits{})},
+		"workflow": {Description: "Check and run Starlark workflows.", Tools: s.workflowEng.SnapshotTools(s.workflowSources, knownWorkflowTools(cfg), workflowLimits(cfg))},
 		"delegate": {Description: "Delegate a bounded task to a sub-agent."},
 		"browser":  {Description: "Use the browser to inspect and interact with public websites.", Tools: s.browser.Tools()},
 	}
 }
 
-func (a *application) workflowHost(s *snapshot) *workflow.Engine {
+func workflowLimits(cfg *config.Config) workflow.Limits {
+	return workflow.Limits{Timeout: seconds(cfg.Limits.RunTimeoutSec), MaxTokens: cfg.Limits.MaxRunTokens}
+}
+
+func (a *application) workflowHost(s *snapshot, base llm.Config, secrets map[string]string) *workflow.Engine {
+	type endpoint struct {
+		provider llm.Provider
+		url, key string
+	}
+	endpointFor := func(cfg llm.Config) endpoint { return endpoint{cfg.Provider, cfg.BaseURL, cfg.APIKey} }
+	clients := map[endpoint]*llm.Client{endpointFor(base): s.llmClient}
+	var clientsMu sync.Mutex
+	clientFor := func(cfg llm.Config) (*llm.Client, error) {
+		key := endpointFor(cfg)
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
+		if client := clients[key]; client != nil {
+			return client, nil
+		}
+		client, err := llm.NewClient(cfg)
+		if err == nil {
+			clients[key] = client
+		}
+		return client, err
+	}
 	return &workflow.Engine{
 		CallTool: func(ctx context.Context, name string, args map[string]any) (any, error) {
 			raw, err := json.Marshal(args)
@@ -257,6 +274,8 @@ func (a *application) workflowHost(s *snapshot) *workflow.Engine {
 		},
 		CallLLM: func(ctx context.Context, prompt, tier string, extract bool) (any, error) {
 			model := s.cfg.LLM.Model
+			cfg := base
+			temperature, maxTokens := s.cfg.LLM.Temperature, s.cfg.LLM.MaxTokens
 			if tier != "" && tier != "default" && tier != "base" {
 				override, ok := s.cfg.LLM.Tiers[tier]
 				if !ok {
@@ -265,13 +284,53 @@ func (a *application) workflowHost(s *snapshot) *workflow.Engine {
 				if override.Model != "" {
 					model = override.Model
 				}
+				if override.Provider != "" {
+					cfg.Provider = llm.Provider(override.Provider)
+					if cfg.Provider != base.Provider {
+						cfg.BaseURL = ""
+					}
+				}
+				if override.BaseURL != "" {
+					cfg.BaseURL = override.BaseURL
+				}
+				if cfg.Provider != base.Provider || cfg.BaseURL != base.BaseURL {
+					cfg.APIKey = ""
+				}
+				if override.APIKey != "" {
+					cfg.APIKey = secrets["llm.tiers."+tier+".api_key"]
+				}
+				if override.Temperature != nil {
+					temperature = *override.Temperature
+				}
+				if override.MaxTokens > 0 {
+					maxTokens = override.MaxTokens
+				}
 			}
-			req := llm.ChatRequest{Model: model, Messages: []llm.Message{{Role: "user", Content: prompt}}}
+			client, err := clientFor(cfg)
+			if err != nil {
+				return nil, err
+			}
+			req := llm.ChatRequest{Model: model, Temperature: &temperature, Messages: []llm.Message{{Role: "user", Content: prompt}}}
 			if extract {
 				req.ResponseFormat = &llm.ResponseFormat{Type: "json_object"}
 			}
-			response, err := s.llmClient.Complete(ctx, req)
+			promptTokens := llm.EstimateTokens(req.Messages, nil)
+			output, settle, err := workflow.ReserveModelTokens(ctx, promptTokens, maxTokens)
+			req.MaxTokens = output
 			if err != nil {
+				return nil, err
+			}
+			response, err := client.Complete(ctx, req)
+			if err != nil {
+				_ = settle(0)
+				return nil, err
+			}
+			completion := response.Usage.CompletionTokens
+			if completion <= 0 {
+				completion = llm.EstimateTokens([]llm.Message{response.Message}, nil)
+			}
+			used := max(response.Usage.TotalTokens, max(promptTokens, response.Usage.PromptTokens)+completion)
+			if err := settle(used); err != nil {
 				return nil, err
 			}
 			s.usage.Add(response.Usage)
@@ -303,4 +362,43 @@ func knownWorkflowTools(cfg *config.Config) map[string]bool {
 	names := KnownTools()
 	names["mcp::*"] = len(cfg.MCP.Servers) > 0
 	return names
+}
+
+// wireBoundaries builds the local policy and MCP configuration without starting any processes.
+func (a *application) wireBoundaries(s *snapshot, secrets map[string]string) (err error) {
+	cfg := s.cfg
+	protected := []string{a.paths.DBFile(), a.paths.DBFile() + "-wal", a.paths.DBFile() + "-shm",
+		a.paths.DBFile() + "-journal", a.paths.StagedDir(), a.paths.RuntimeDir, a.paths.MasterKeyFile(), a.paths.CredentialsFile(), a.paths.MemoryFile()}
+	workDir := toolWorkDir(a.paths, cfg)
+	s.roots, err = tools.NewRootSet(tools.RootOptions{RO: cfg.Sandbox.RO, RW: cfg.Sandbox.RW,
+		WorkDir: workDir, ConfigDir: a.paths.ConfigDir, ProtectedPaths: protected})
+	if err != nil {
+		return err
+	}
+	s.policyCfg = policy.Config{PolicyVersion: a.policyVersion(s), RO: cfg.Sandbox.RO, RW: cfg.Sandbox.RW,
+		WorkDir: workDir, ConfigDir: a.paths.ConfigDir, ProtectedPaths: protected,
+		ParseArgs: llm.ParseArgs, Scrub: a.secrets.scrub, Approvals: a.approvals,
+		SendApproval: a.sendApproval, VirtualRead: tools.IsVirtualDoc, PathFields: policy.BuiltinPathFields()}
+	for _, rule := range cfg.Permissions {
+		s.policyCfg.Rules = append(s.policyCfg.Rules, policy.Rule{Tool: rule.Match.Tool, Risk: rule.Match.Risk, Path: rule.Match.Path,
+			Command: rule.Match.Command, ReadOnly: rule.Match.ReadOnly, Action: policy.Action(rule.Action)})
+	}
+	if _, err := policy.NewToolDispatcher(s.policyCfg); err != nil {
+		return err
+	}
+	var mcpServers []mcp.ServerConfig
+	for name, cfg := range cfg.MCP.Servers {
+		env := make(map[string]string, len(cfg.Env))
+		for key := range cfg.Env {
+			env[key] = secrets["mcp.servers."+name+".env."+key]
+		}
+		mcpServers = append(mcpServers, mcp.ServerConfig{Name: name, Command: cfg.Command, Args: cfg.Args,
+			Env: env, Trusted: cfg.Trusted, Timeout: seconds(cfg.TimeoutSec)})
+	}
+	s.mcpMgr, err = mcp.NewManager(mcpServers)
+	if err != nil {
+		return err
+	}
+
+	return err
 }

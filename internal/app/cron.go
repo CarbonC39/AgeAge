@@ -21,7 +21,10 @@ import (
 )
 
 func (a *application) executeJob(ctx context.Context, job store.Job) (string, error) {
-	s, release := a.lease()
+	s, release, err := a.lease()
+	if err != nil {
+		return "", err
+	}
 	defer release()
 	ctx, cancel := context.WithTimeout(ctx, seconds(positive(s.cfg.Cron.TimeoutSec, 300)))
 	defer cancel()
@@ -38,9 +41,13 @@ func (a *application) executeJob(ctx context.Context, job store.Job) (string, er
 	ctx = withRunScope(ctx, scope)
 	var text string
 	if job.TargetKind == "workflow" {
-		args, encodeErr := json.Marshal(target.Args)
-		if encodeErr != nil {
-			return "", encodeErr
+		var args []byte
+		if target.Args != nil {
+			var encodeErr error
+			args, encodeErr = json.Marshal(target.Args)
+			if encodeErr != nil {
+				return "", encodeErr
+			}
 		}
 		text, err = a.runWorkflow(ctx, s, target.Target, string(args))
 	} else {
@@ -231,6 +238,11 @@ func (h controlHandler) RunCron(ctx context.Context, id string, req ctl.CronRunR
 	if req.Wait {
 		defer done()
 		run, err = execute(runCtx)
+		if run.Status == "failed" || run.Status == "interrupted" {
+			failure := apiError(500, "cron_run_"+run.Status, h.secrets.scrub(run.ErrorText), false)
+			failure.Details = map[string]any{"job_id": id, "run_id": fmt.Sprint(run.ID), "status": run.Status}
+			return nil, failure
+		}
 		if err != nil {
 			return nil, h.operationError("cron", err)
 		}

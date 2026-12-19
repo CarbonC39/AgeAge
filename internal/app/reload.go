@@ -83,8 +83,14 @@ func checkConfig(ctx context.Context, paths config.InstancePaths, cfg *config.Co
 }
 
 // CheckConfig validates configuration without starting a daemon.
-func CheckConfig(ctx context.Context, paths config.InstancePaths) error {
+func CheckConfig(ctx context.Context, paths config.InstancePaths) (err error) {
 	a := &application{paths: paths}
+	defer func() {
+		if err != nil {
+			err = a.safeConfigError(err)
+		}
+	}()
+
 	cfg, err := config.Load(paths)
 	if err != nil {
 		return err
@@ -98,9 +104,12 @@ func CheckConfig(ctx context.Context, paths config.InstancePaths) error {
 		return err
 	}
 	a.registerVaultSecrets()
-	_, err = a.resolveConfigSecrets(cfg)
+	secrets, err := a.resolveConfigSecrets(cfg)
+	s := &snapshot{cfg: cfg, version: 1}
+	defer s.close()
+	boundaryErr := a.wireBoundaries(s, secrets)
 	_, modelErr := llm.NewClient(llm.Config{Provider: llm.Provider(cfg.LLM.Provider), BaseURL: cfg.LLM.BaseURL})
-	return errors.Join(checkConfig(ctx, paths, cfg, ext, true), err, modelErr, validateExtensions(paths, cfg, ext))
+	return errors.Join(checkConfig(ctx, paths, cfg, ext, true), err, modelErr, boundaryErr, validateExtensions(paths, cfg, ext))
 }
 
 func (a *application) buildSnapshot(ctx context.Context, previous *snapshot, force bool) (*snapshot, error) {
@@ -192,32 +201,75 @@ func (a *application) resolveConfigSecrets(cfg *config.Config) (map[string]strin
 	return resolved, nil
 }
 
-func (a *application) lease() (*snapshot, func()) {
+func (a *application) lease() (*snapshot, func(), error) {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
+	if a.draining.Load() {
+		return nil, nil, apiError(503, "shutting_down", "Daemon is shutting down.", true)
+	}
 	s := a.active.Load()
 	s.users.Add(1)
-	return s, s.users.Done
+	return s, s.users.Done, nil
 }
 
 func (s *snapshot) close() error {
-	var err error
-	if s.mcpMgr != nil {
-		err = s.mcpMgr.CloseAll()
-	}
-	if s.browser != nil {
-		err = errors.Join(err, s.browser.Close())
-	}
+	err := s.closeProcesses()
 	if s.roots != nil {
 		err = errors.Join(err, s.roots.Close())
 	}
 	return err
 }
 
+func (s *snapshot) closeProcesses() error {
+	var wg sync.WaitGroup
+	var mcpErr, browserErr error
+	if s.mcpMgr != nil {
+		wg.Go(func() { mcpErr = s.mcpMgr.CloseAll() })
+	}
+	if s.browser != nil {
+		wg.Go(func() { browserErr = s.browser.Close() })
+	}
+	wg.Wait()
+	return errors.Join(mcpErr, browserErr)
+}
+
 func (a *application) retire(s *snapshot) {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	a.retireLocked(s)
+}
+
+func (a *application) retireLocked(s *snapshot) {
 	s.retired.Do(func() {
+		if a.retiring == nil {
+			a.retiring = make(map[*snapshot]struct{})
+		}
+		a.retiring[s] = struct{}{}
 		a.cleanup.Go(func() {
-			s.users.Wait()
+			defer func() {
+				a.stateMu.Lock()
+				delete(a.retiring, s)
+				a.stateMu.Unlock()
+			}()
+			usersDone := make(chan struct{})
+			go func() { s.users.Wait(); close(usersDone) }()
+			timer := time.NewTimer(10 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-usersDone:
+			case <-timer.C:
+				if err := s.closeProcesses(); err != nil {
+					a.report("snapshot process cleanup", err)
+				}
+				// Keep filesystem handles available until their last user releases them.
+				go func() {
+					<-usersDone
+					if s.roots != nil {
+						_ = s.roots.Close()
+					}
+				}()
+				return
+			}
 			if err := s.close(); err != nil {
 				a.report("snapshot cleanup", err)
 			}
@@ -225,10 +277,16 @@ func (a *application) retire(s *snapshot) {
 	})
 }
 
-func (a *application) publish(s *snapshot) int {
+func (a *application) publish(s *snapshot) (int, bool) {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
+	if a.draining.Load() {
+		return 0, false
+	}
 	previous := a.active.Swap(s)
+	if previous != nil {
+		a.retireLocked(previous)
+	}
 	revoked := 0
 	if previous != nil && previous.policyCfg.PolicyVersion != s.policyCfg.PolicyVersion {
 		revoked = a.approvals.RevokeForPolicyVersion(previous.policyCfg.PolicyVersion)
@@ -242,7 +300,7 @@ func (a *application) publish(s *snapshot) int {
 		cfg.Homeserver, cfg.UserID, cfg.AccessToken = a.matrixIdentity.Homeserver, a.matrixIdentity.UserID, a.matrixIdentity.AccessToken
 		a.matrix.UpdateConfig(cfg, s.cfg.Multimodal)
 	}
-	return revoked
+	return revoked, true
 }
 
 func (a *application) reload(ctx context.Context, force, dryRun bool) (ReloadResult, error) {
@@ -259,7 +317,7 @@ func (a *application) reload(ctx context.Context, force, dryRun bool) (ReloadRes
 	candidate, err := a.buildSnapshot(ctx, previous, force)
 	if ctx.Err() != nil {
 		if candidate != nil {
-			a.retire(candidate)
+			_ = candidate.close()
 		}
 		return result, ctx.Err()
 	}
@@ -279,25 +337,36 @@ func (a *application) reload(ctx context.Context, force, dryRun bool) (ReloadRes
 	}
 	result.OK, result.RestartRequired, result.RestartFields = true, candidate.restartRequired, candidate.restartFields
 	if dryRun {
-		a.retire(candidate)
+		_ = candidate.close()
 		return result, nil
 	}
-	result.RevokedApprovals = a.publish(candidate)
+	for _, health := range previous.mcpMgr.Health() {
+		if health.State == "connected" {
+			result.DrainedMCPServers = append(result.DrainedMCPServers, health.Server)
+		}
+	}
+	if len(result.DrainedMCPServers) > 0 {
+		result.Warnings = append(result.Warnings, "Previous MCP connections have up to 10 seconds to drain.")
+	}
+	revoked, published := a.publish(candidate)
+	if !published {
+		_ = candidate.close()
+		return result, apiError(503, "shutting_down", "Daemon is shutting down.", true)
+	}
+	result.RevokedApprovals = revoked
 	result.Applied, result.ConfigVersion, result.ReloadedAt = true, candidate.version, candidate.loadedAt
 	result.AppliedImmediately = []string{"permissions", "matrix admission", "storage limits", "cron settings", "models and tool packs for new runs", "skills and workflows for new runs"}
 	result.AppliedNextSession = []string{"SOUL.md", "AGENT.md", "preloaded memory", "static prompt pack index"}
-	for _, health := range previous.mcpMgr.Health() {
-		if health.State == "connected" || health.State == "connecting" {
-			result.Warnings = append(result.Warnings, "Previous MCP connections close after their active runs finish.")
-			break
-		}
-	}
-	a.retire(previous)
 	return result, nil
 }
 
 func policyChanged(old, next *config.Config) bool {
 	return !reflect.DeepEqual(old.Permissions, next.Permissions) ||
+		!slices.Equal(old.WebSearch.AllowedDomains, next.WebSearch.AllowedDomains) ||
+		!slices.Equal(old.WebSearch.BlockedDomains, next.WebSearch.BlockedDomains) ||
+		!slices.Equal(old.WebFetch.AllowedDomains, next.WebFetch.AllowedDomains) ||
+		!slices.Equal(old.Browser.AllowedDomains, next.Browser.AllowedDomains) ||
+		!reflect.DeepEqual(old.Multimodal, next.Multimodal) ||
 		!reflect.DeepEqual(old.Sandbox, next.Sandbox) ||
 		!reflect.DeepEqual(old.Tools, next.Tools) ||
 		!reflect.DeepEqual(old.MCP, next.MCP) ||

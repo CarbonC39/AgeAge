@@ -11,6 +11,7 @@ CREATE TABLE sessions (
     is_active INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0,1)),
     context_md TEXT NOT NULL DEFAULT '',
     opened_packs_json TEXT NOT NULL DEFAULT '[]',
+    todos_json TEXT NOT NULL DEFAULT '[]',
     cleared_after_ingest_seq INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL

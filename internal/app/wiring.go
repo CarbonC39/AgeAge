@@ -297,7 +297,7 @@ func (a *application) wireBoundaries(s *snapshot, secrets map[string]string) (er
 	}
 	s.policyCfg = policy.Config{PolicyVersion: a.policyVersion(s), RO: cfg.Sandbox.RO, RW: cfg.Sandbox.RW,
 		WorkDir: workDir, ConfigDir: a.paths.ConfigDir, ProtectedPaths: protected,
-		DenyNetwork: cfg.Tools.DenyNetwork,
+		DenyNetwork: cfg.Tools.DenyNetwork, BashApproval: cfg.Tools.Bash.Approval, BashExtraDangerous: cfg.Tools.Bash.ExtraDangerous,
 		CrossDomainSend: func(ctx context.Context, tool string) bool {
 			return tool == "send_file" && runScope(ctx).matrix
 		},

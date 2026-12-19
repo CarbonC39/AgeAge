@@ -36,9 +36,10 @@ func (s *runState) callIDs(calls []llm.ToolCall) []llm.ToolCall {
 }
 
 type callOutcome struct {
-	result policy.ToolResult
-	err    error
-	effect toolEffect
+	result   policy.ToolResult
+	err      error
+	effect   toolEffect
+	executed bool
 }
 
 type toolEffect struct {
@@ -110,7 +111,10 @@ func (s *runState) executeCalls(ctx context.Context, active map[string]mountedTo
 			replies[0].UsedPacks = append(replies[0].UsedPacks, outcome.effect.usedPacks...)
 			if outcome.effect.plan {
 				s.todos = outcome.effect.todos
-				s.emit(s.progress.OnPlanUpdated, ProgressEvent{Label: "Todos updated", Todos: slices.Clone(s.todos)})
+				s.planUpdated, s.toolAfterPlan = true, false
+				s.emit(s.progress.OnPlanUpdated, ProgressEvent{Todos: slices.Clone(s.todos)})
+			} else if s.planUpdated && outcome.executed {
+				s.toolAfterPlan = true
 			}
 			if outcome.effect.skill {
 				s.activeSkills[call.ID] = true
@@ -172,18 +176,32 @@ func (s *runState) dispatchBatch(ctx context.Context, dispatcher *policy.ToolDis
 	var group sync.WaitGroup
 	for i, call := range calls {
 		name := call.Function.Name
-		s.emit(s.progress.OnToolStart, ProgressEvent{Label: name})
+		progressID := call.ID
+		if s.depth > 0 {
+			progressID = s.turnID + ":" + call.ID
+		}
+		s.emit(s.progress.OnToolStart, ProgressEvent{ID: progressID, Label: name, Detail: toolHint(name, call.Function.Arguments)})
 		if name == "ask_user" {
 			s.emit(s.progress.OnWaiting, ProgressEvent{Label: name, Status: "input"})
 		}
 		invoke := func() {
 			req := s.scope
 			req.Tool, req.Args, req.AllowedTools = name, call.Function.Arguments, names
+			req.OnExecute = func() { outcomes[i].executed = true }
 			callCtx := context.WithValue(ctx, toolContextKey{}, &toolContext{s, active, &outcomes[i].effect})
 			callCtx = policy.WithCallerScope(callCtx, policy.CallerScope{
 				SessionID: req.SessionID, RoomID: req.RoomID, ThreadID: req.ThreadID, OwnerID: s.requester, Admin: s.admin,
 			})
 			outcomes[i].result, outcomes[i].err = dispatcher.Dispatch(callCtx, req)
+			status, detail := "done", ""
+			if err := outcomes[i].err; err != nil {
+				failure := RunFailure(err)
+				status, detail = "error", failure.Message
+				if name == "bash" {
+					detail = failure.Category
+				}
+			}
+			s.emit(s.progress.OnToolEnd, ProgressEvent{ID: progressID, Label: name, Status: status, Detail: detail})
 		}
 		if len(calls) == 1 {
 			invoke()
@@ -192,13 +210,6 @@ func (s *runState) dispatchBatch(ctx context.Context, dispatcher *policy.ToolDis
 		}
 	}
 	group.Wait()
-	for i, call := range calls {
-		status, detail := "done", ""
-		if err := outcomes[i].err; err != nil {
-			status, detail = "error", truncateUTF8(err.Error(), 240)
-		}
-		s.emit(s.progress.OnToolEnd, ProgressEvent{Label: call.Function.Name, Status: status, Detail: detail})
-	}
 	return outcomes
 }
 

@@ -91,6 +91,7 @@ func TestInitAndConfigCheck(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	valid := strings.Replace(string(actual), `backend = "bwrap"`, `backend = "none"`, 1)
+	valid += "\n[tools.bash]\napproval = \"always\"\n"
 	valid = strings.Replace(valid, `network = "deny"`, `network = "allow"`, 1)
 	writeCLIFile(t, paths.ConfigFile(), valid)
 	if output, err := executeCommand(t.Context(), flags, "config", "check"); err != nil || !strings.Contains(output, "Configuration is valid") {
@@ -98,6 +99,7 @@ func TestInitAndConfigCheck(t *testing.T) {
 	}
 	for _, test := range []struct{ name, config, expected string }{
 		{"unknown key", valid + "\n[unknown]\nfield=1\n", "unknown configuration keys"},
+		{"unsandboxed Bash", strings.Replace(valid, `approval = "always"`, `approval = "never"`, 1), "approval must be always"},
 		{"invalid TOML", "[llm\n", "invalid TOML syntax"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -109,12 +111,23 @@ func TestInitAndConfigCheck(t *testing.T) {
 	}
 }
 
+func TestInitFull(t *testing.T) {
+	paths, flags := cliPaths(t)
+	if _, err := executeCommand(t.Context(), flags, "init", "--full"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(paths.ConfigFile())
+	if err != nil || string(raw) != config.FullConfigTemplate() {
+		t.Fatalf("full template mismatch: %v", err)
+	}
+}
+
 func TestOfflineGCUsesInstanceLock(t *testing.T) {
 	paths, flags := cliPaths(t)
 	if _, err := executeCommand(t.Context(), flags, "init", "--minimal"); err != nil {
 		t.Fatal(err)
 	}
-	writeCLIFile(t, paths.ConfigFile(), "[llm]\nmodel = 'unused'\n[sandbox]\nbackend = 'none'\nnetwork = 'allow'\n")
+	writeCLIFile(t, paths.ConfigFile(), "[llm]\nmodel = 'unused'\n[tools.bash]\napproval = 'always'\n[sandbox]\nbackend = 'none'\nnetwork = 'allow'\n")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	lifetime, stop := context.WithCancel(ctx)

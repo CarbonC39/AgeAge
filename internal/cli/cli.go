@@ -91,7 +91,7 @@ func (o *options) connect() *cobra.Command {
 }
 
 func (o *options) initCommand() *cobra.Command {
-	var force bool
+	var force, full bool
 	cmd := &cobra.Command{Use: "init", Short: "Initialize the instance directories and configuration", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			paths, err := o.paths()
@@ -106,7 +106,11 @@ func (o *options) initCommand() *cobra.Command {
 					return err
 				}
 			}
-			if err := writePrivate(paths.ConfigFile(), config.MinimalConfigTemplate(), force); err != nil {
+			template := config.MinimalConfigTemplate()
+			if full {
+				template = config.FullConfigTemplate()
+			}
+			if err := writePrivate(paths.ConfigFile(), template, force); err != nil {
 				return err
 			}
 			if err := writePrivate(paths.MemoryFile(), "", false); err != nil && !errors.Is(err, os.ErrExist) {
@@ -125,7 +129,9 @@ func (o *options) initCommand() *cobra.Command {
 			}
 			return printLine(cmd, "Initialized "+paths.ConfigFile())
 		}}
-	cmd.Flags().Bool("minimal", false, "Use the minimal configuration template")
+	cmd.Flags().Bool("minimal", false, "Use the minimal configuration template (default)")
+	cmd.Flags().BoolVar(&full, "full", false, "Use the full example configuration template")
+	cmd.MarkFlagsMutuallyExclusive("minimal", "full")
 	cmd.Flags().BoolVar(&force, "force", false, "Replace an existing configuration file")
 	return cmd
 }

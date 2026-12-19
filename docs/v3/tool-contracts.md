@@ -335,9 +335,11 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 }
 ```
 
+## Always-mounted control
+
 ### `update_todos`
 - **Risk**: `interact` · **Idempotent**: `true`
-- **Behavior**: Pure-data replacement of the active run's todo list, rendered in `ProgressCard` and trailing `<todos>` block. No hidden planner side effects.
+- **Behavior**: Replaces the session todo list, rendered in the progress card and trailing `<todos>` block. Unfinished todos carry over to the next turn.
 - **JSON Schema**:
 ```json
 {

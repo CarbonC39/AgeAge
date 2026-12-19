@@ -503,7 +503,7 @@ func TestDispatcherDisablesAlwaysForSensitiveActions(t *testing.T) {
 		},
 	)
 	requests := []DispatchRequest{
-		dispatchRequest("bash", `{"command":"echo test"}`),
+		dispatchRequest("bash", `{"command":"rm -rf test"}`),
 		dispatchRequest("send", `{}`),
 		dispatchRequest("file_delete", `{"path":"test.txt"}`),
 		dispatchRequest("browser_action", `{}`),

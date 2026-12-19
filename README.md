@@ -26,7 +26,7 @@ A minimal, high-control, **Matrix-first personal assistant harness** built for n
 
 3. **Configure secrets and settings**
 
-   Edit `~/.config/ageage/personal/config.toml` (see [docs/config.md](docs/config.md)) and optional `~/.config/ageage/personal/env`, then validate:
+   Edit `~/.config/ageage/personal/config.toml` (see [docs/config.md](docs/config.md)) and optional `~/.config/ageage/personal/env`, then validate. Use `ageage init --full` to start with the [full config example](config.example.toml) and [env.example](env.example) for secret references.
 
    ```sh
    ageage config check --instance personal
@@ -77,6 +77,8 @@ ro      = ["~/projects/ref"]
 network = "allow"
 ```
 
+With `[tools.bash]`, the default `approval = "dangerous"` asks before flagged commands and runs other commands in the sandbox without prompting. Use `extra_dangerous` to flag additional commands. With `sandbox.backend = "none"`, set `approval = "always"`. [Bash approval settings](docs/config.md#toolsbash)
+
 ## Matrix `!` Commands
 
 | Command | Description |
@@ -84,7 +86,7 @@ network = "allow"
 | `!help` | Show available commands and active skills/workflows |
 | `!stop` / `!session abort` | Cancel the active run and pending approvals |
 | `!sessions` / `!session [list\|new\|switch\|remove]` | Manage sessions for the current room or thread |
-| `!clear` | Clear session history and advance the room-log watermark |
+| `!clear` | Clear session history and todos, then advance the room-log watermark |
 | `!summarize` | Trigger immediate Stage 2 context compaction |
 | `!undo` | Undo the last turn |
 | `!retry [text]` | Retry the last prompt (optionally with edited text) |
@@ -92,7 +94,7 @@ network = "allow"
 | `!<skill>` / `!<workflow> [args]` | Invoke an installed skill or workflow |
 | `!!<text>` | Bypass trigger prefix / force-send message |
 | `!reload` | Validate and reload config and extensions (`admin_users` only) |
-| `!status` | Show activity in the current room or thread |
+| `!status` | Show room or thread activity, prompt cache usage, Matrix sync, disk usage, and recent error status |
 
 ## CLI Commands
 
@@ -101,7 +103,7 @@ All commands accept `--instance <name>` and talk to the running daemon over `$XD
 ```text
 ageage connect --instance <name>
 ageage run --instance <name> "<prompt>"
-ageage init --minimal --instance <name>
+ageage init [--minimal | --full] --instance <name>
 ageage config check --instance <name>
 ageage reload --instance <name>
 ageage status --instance <name>
@@ -113,7 +115,7 @@ ageage cred keygen|list|add|set|remove --instance <name>
 
 ## Packs, Skills, and Workflows
 
-- **Always-on packs** keep the default tool schema compact (`fs`, `bash`, `web`, `send_file`, `memory`, plus `open_pack`).
+- **Always-on packs** keep the default tool schema compact (`fs`, `bash`, `web`, `send_file`, `memory`, plus `open_pack` and `update_todos`).
 - **On-demand packs** (`interact`, `cron`, `workflow`, `delegate`, `browser`, and optional MCP servers) stay out of `tools[]` until loaded with `open_pack(name)`.
 - **Skills** live in `$DATA/ext/skills/*.md`. Opening a skill returns its markdown body in a tool result without modifying `tools[]` or invalidating the prompt cache.
 - **Workflows** live in `$DATA/ext/workflows/*.star` and run inside Starlark with bounded host primitives (`tool`, `llm`, `notify`, `pmap`, `attempt`, `retry`).

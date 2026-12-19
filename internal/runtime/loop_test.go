@@ -39,6 +39,12 @@ func assertTodoHistory(t *testing.T, db *store.Store, sessionID string, want []s
 	}
 }
 
+func lookupPack(db *store.Store) *PackCatalog {
+	return NewPackCatalog(PackCatalogOptions{Store: db, Always: map[string]Pack{
+		"test": {Tools: []policy.Tool{textTool("lookup", "Found it")}},
+	}})
+}
+
 func pendingPlanResponse() *llm.Response {
 	return toolCalls(modelCall("plan", "update_todos", `{"items":[{"task":"Write report","status":"pending"}]}`))
 }
@@ -50,19 +56,18 @@ func TestRuntimeTodoFollowUpFailureSavesCandidate(t *testing.T) {
 		want  error
 		calls int
 	}{
-		{"network", networkError, 3},
-		{"budget admission", ErrRunTokens, 2},
-		{"over-budget tool response", ErrRunTokens, 3},
-		{"cancellation", context.Canceled, 3},
-		{"canceled with response", context.Canceled, 3},
+		{"network", networkError, 4},
+		{"budget admission", ErrRunTokens, 3},
+		{"over-budget tool response", ErrRunTokens, 4},
+		{"cancellation", context.Canceled, 4},
+		{"canceled with response", context.Canceled, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, session, _ := runtimeStore(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			catalog := NewPackCatalog(PackCatalogOptions{Store: db, Always: map[string]Pack{"interact": {}}})
 			calls, thinking, toolStarts := 0, 0, 0
-			e := newTestEngine(t, EngineOptions{Store: db, Packs: catalog,
+			e := newTestEngine(t, EngineOptions{Store: db, Packs: lookupPack(db),
 				Config: config.Config{Limits: config.LimitsConfig{MaxRunTokens: 10000}},
 				Client: modelFunc(func(ctx context.Context, req llm.ChatRequest) (*llm.Response, error) {
 					calls++
@@ -72,9 +77,13 @@ func TestRuntimeTodoFollowUpFailureSavesCandidate(t *testing.T) {
 						resp.Usage = llm.Usage{PromptTokens: 500, CompletionTokens: 100}
 						return resp, nil
 					case 2:
+						resp := toolCalls(modelCall("lookup", "lookup", "{}"))
+						resp.Usage = llm.Usage{PromptTokens: 500, CompletionTokens: 100}
+						return resp, nil
+					case 3:
 						resp := finalText("Keep this candidate")
-						if tc.calls == 2 {
-							resp.Usage = llm.Usage{PromptTokens: 9000, CompletionTokens: 390}
+						if tc.calls == 3 {
+							resp.Usage = llm.Usage{PromptTokens: 8500, CompletionTokens: 290}
 						}
 						return resp, nil
 					default:
@@ -106,7 +115,7 @@ func TestRuntimeTodoFollowUpFailureSavesCandidate(t *testing.T) {
 				},
 				OnToolStart: func(ProgressEvent) { toolStarts++ },
 			}})
-			if !errors.Is(err, tc.want) || calls != tc.calls || result.Iterations != calls || thinking != calls || toolStarts != 1 {
+			if !errors.Is(err, tc.want) || calls != tc.calls || result.Iterations != calls || thinking != 0 || toolStarts != 2 {
 				t.Fatalf("result=%+v error=%v calls=%d thinking=%d tool starts=%d", result, err, calls, thinking, toolStarts)
 			}
 			assertTodoHistory(t, db, session.ID, []string{"Keep this candidate"})
@@ -116,19 +125,20 @@ func TestRuntimeTodoFollowUpFailureSavesCandidate(t *testing.T) {
 
 func TestRuntimeTodoSteeringTakesPriority(t *testing.T) {
 	db, session, _ := runtimeStore(t)
-	catalog := NewPackCatalog(PackCatalogOptions{Store: db, Always: map[string]Pack{"interact": {}}})
 	var e *Engine
 	calls := 0
 	reserved := make(chan struct{})
 	release := make(chan struct{})
 	prepared := make(chan bool, 1)
-	e = newTestEngine(t, EngineOptions{Store: db, Packs: catalog,
+	e = newTestEngine(t, EngineOptions{Store: db, Packs: lookupPack(db),
 		Client: modelFunc(func(_ context.Context, req llm.ChatRequest) (*llm.Response, error) {
 			calls++
 			switch calls {
 			case 1:
 				return pendingPlanResponse(), nil
 			case 2:
+				return toolCalls(modelCall("lookup", "lookup", "{}")), nil
+			case 3:
 				go func() {
 					prepared <- e.PrepareSteering(session.ID, func(ctx context.Context) SteeringInput {
 						close(reserved)
@@ -155,10 +165,10 @@ func TestRuntimeTodoSteeringTakesPriority(t *testing.T) {
 				return finalText("Updated answer"), nil
 			}
 		})})
-	result, err := e.RunTurn(t.Context(), TurnRequest{SessionID: session.ID, Text: "Write a report", MaxIterations: 3,
+	result, err := e.RunTurn(t.Context(), TurnRequest{SessionID: session.ID, Text: "Write a report", MaxIterations: 4,
 		Progress: ProgressCallbacks{OnWaiting: func(ProgressEvent) { close(release) }},
 	})
-	if err != nil || result.Text != "Updated answer" || calls != 3 || !<-prepared {
+	if err != nil || result.Text != "Updated answer" || calls != 4 || !<-prepared {
 		t.Fatalf("result=%+v err=%v calls=%d", result, err, calls)
 	}
 	assertTodoHistory(t, db, session.ID, []string{"First answer", "Updated answer"})
@@ -166,18 +176,20 @@ func TestRuntimeTodoSteeringTakesPriority(t *testing.T) {
 
 func TestRuntimeTodoSkipsNudgeOnLastIteration(t *testing.T) {
 	db, session, _ := runtimeStore(t)
-	catalog := NewPackCatalog(PackCatalogOptions{Store: db, Always: map[string]Pack{"interact": {}}})
 	calls := 0
-	e := newTestEngine(t, EngineOptions{Store: db, Packs: catalog,
+	e := newTestEngine(t, EngineOptions{Store: db, Packs: lookupPack(db),
 		Client: modelFunc(func(_ context.Context, _ llm.ChatRequest) (*llm.Response, error) {
 			calls++
 			if calls == 1 {
 				return pendingPlanResponse(), nil
 			}
+			if calls == 2 {
+				return toolCalls(modelCall("lookup", "lookup", "{}")), nil
+			}
 			return finalText("Last answer"), nil
 		})})
-	result, err := e.RunTurn(t.Context(), TurnRequest{SessionID: session.ID, Text: "Write a report", MaxIterations: 2})
-	if err != nil || result.Text != "Last answer" || calls != 2 {
+	result, err := e.RunTurn(t.Context(), TurnRequest{SessionID: session.ID, Text: "Write a report", MaxIterations: 3})
+	if err != nil || result.Text != "Last answer" || calls != 3 {
 		t.Fatalf("result=%+v err=%v calls=%d", result, err, calls)
 	}
 	assertTodoHistory(t, db, session.ID, []string{"Last answer"})
@@ -226,7 +238,7 @@ func TestRuntimeTokenBudgetAdmissionAndSettlement(t *testing.T) {
 				OnToolStart: func(ProgressEvent) { toolStarts++ },
 			}})
 			if !errors.Is(err, tc.wantErr) || result.Text != tc.wantText || toolStarts != 0 ||
-				calls != tc.wantCalls || result.Iterations != calls || thinking != calls ||
+				calls != tc.wantCalls || result.Iterations != calls || thinking != 0 ||
 				result.Tokens != tc.wantCalls*10001 || result.Usage.TotalTokens != tc.wantCalls*10001 {
 				t.Fatalf("result=%+v error=%v calls=%d thinking=%d tool starts=%d", result, err, calls, thinking, toolStarts)
 			}

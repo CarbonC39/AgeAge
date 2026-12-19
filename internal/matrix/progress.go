@@ -3,16 +3,16 @@ package matrix
 import (
 	"context"
 	"errors"
-	"net/http"
-	"strconv"
-
 	"fmt"
 	"html"
-	"maunium.net/go/mautrix"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"maunium.net/go/mautrix"
 )
 
 // ProgressMode selects how the Matrix progress card is rendered.
@@ -52,12 +52,14 @@ type TodoItem struct {
 
 // ProgressEvent describes a single runtime progress update.
 type ProgressEvent struct {
-	Kind   ProgressEventKind
-	Label  string
-	Detail string
-	Status string
-	Todos  []TodoItem
-	At     time.Time
+	Kind     ProgressEventKind
+	ID       string
+	Label    string
+	Detail   string
+	Status   string
+	Todos    []TodoItem
+	Restored bool
+	At       time.Time
 }
 
 // ProgressEntry stores one rendered log item in the collapsible card body.
@@ -65,7 +67,7 @@ type ProgressEntry struct {
 	Label  string
 	Detail string
 	Status string
-	At     time.Time
+	Error  string
 }
 
 // SendFn creates a new Matrix message and returns its event ID.
@@ -101,11 +103,15 @@ type ProgressCard struct {
 	opMu sync.Mutex
 
 	mu          sync.Mutex
-	started     bool
+	startedAt   time.Time
+	eligible    bool
+	createTried bool
+	steps       int
+	running     map[string]*ProgressEntry
 	done        bool
 	eventID     string
 	summary     string
-	entries     []ProgressEntry
+	entries     []*ProgressEntry
 	overflow    int
 	todos       []TodoItem
 	dirty       bool
@@ -144,7 +150,8 @@ func NewProgressCard(ctx context.Context, cfg ProgressCardConfig) *ProgressCard 
 		sendFn:       cfg.SendFn,
 		editFn:       cfg.EditFn,
 		baseCtx:      ctx,
-		summary:      "Working...",
+		startedAt:    time.Now(),
+		running:      make(map[string]*ProgressEntry),
 	}
 }
 
@@ -156,24 +163,16 @@ func (c *ProgressCard) Record(ev ProgressEvent) {
 	}
 
 	c.mu.Lock()
-	if c.done {
+	if c.done || !c.applyEventLocked(ev) {
 		c.mu.Unlock()
 		return
 	}
-
-	c.applyEventLocked(ev)
 	c.dirty = true
 
-	if !c.started {
-		c.started = true
-		if c.createDelay > 0 {
-			c.createTimer = time.AfterFunc(c.createDelay, c.onCreateTimer)
-			c.mu.Unlock()
-			return
-		}
-		c.mu.Unlock()
-		c.flush(c.baseCtx, false)
-		return
+	if !c.eligible && !ev.Restored && (ev.Kind == ProgressToolStart || len(c.todos) > 0) {
+		c.eligible = true
+		wait := c.createDelay - time.Since(c.startedAt)
+		c.createTimer = time.AfterFunc(wait, c.onCreateTimer)
 	}
 
 	if c.eventID == "" {
@@ -186,9 +185,8 @@ func (c *ProgressCard) Record(ev ProgressEvent) {
 	c.mu.Unlock()
 }
 
-// Finish locks the card in terminal state and flushes one final edit if a card
-// was already created. If the run completed before CreateDelay, no card is
-// created. Errors from SendFn/EditFn never fail or panic.
+// Finish locks the card in terminal state and delivers its final view if eligible.
+// Errors from SendFn and EditFn do not fail the run.
 func (c *ProgressCard) Finish(ctx context.Context, summary string) {
 	if c == nil || c.mode == ProgressModeOff {
 		return
@@ -211,46 +209,57 @@ func (c *ProgressCard) Finish(ctx context.Context, summary string) {
 		c.editTimer.Stop()
 		c.editTimer = nil
 	}
-	if summary != "" {
-		c.summary = sanitizeProgressText(summary)
-	} else if c.summary == "" || c.summary == "Working..." {
-		c.summary = "Done"
+	c.summary = sanitizeProgressText(summary)
+	if c.summary == "" {
+		c.summary = fmt.Sprintf("Done · %d steps · %s", c.steps, time.Since(c.startedAt).Round(time.Second))
 	}
 	c.dirty = true
 	c.mu.Unlock()
 
-	// Wait for any in-flight create/edit, then send terminal edit ONLY if a card exists.
+	// Wait for any in-flight create or edit before delivering the terminal view.
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
 	eventID := c.eventID
+	create := c.eligible && !c.createTried && time.Since(c.startedAt) >= c.createDelay
 	msg := c.renderLocked()
 	nextAllowed := c.nextAllowed
 	c.dirty = false
 	c.mu.Unlock()
 
-	if eventID != "" && c.editFn != nil {
-		ctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
-		defer cancel()
-		for {
-			if wait := time.Until(nextAllowed); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-			}
-			err := c.editFn(ctx, eventID, progressMsgType, msg)
-			now := time.Now()
-			delay := matrixRetryDelay(err, now)
-			if delay <= 0 || ctx.Err() != nil {
+	if !create && (eventID == "" || c.editFn == nil) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+	defer cancel()
+	for ctx.Err() == nil {
+		if wait := time.Until(nextAllowed); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
 				return
+			case <-timer.C:
 			}
-			nextAllowed = now.Add(delay)
 		}
+		var err error
+		if create {
+			eventID, err = c.sendFn(ctx, progressMsgType, msg)
+			if err == nil {
+				c.mu.Lock()
+				c.eventID = eventID
+				c.mu.Unlock()
+			}
+		} else {
+			err = c.editFn(ctx, eventID, progressMsgType, msg)
+		}
+		now := time.Now()
+		delay := matrixRetryDelay(err, now)
+		if delay <= 0 {
+			return
+		}
+		nextAllowed = now.Add(delay)
 	}
 }
 
@@ -349,7 +358,7 @@ func (c *ProgressCard) flush(ctx context.Context, fromCreateTimer bool) {
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
-	if c.done || ctx.Err() != nil {
+	if c.done || !c.eligible || ctx.Err() != nil {
 		c.mu.Unlock()
 		return
 	}
@@ -364,6 +373,9 @@ func (c *ProgressCard) flush(ctx context.Context, fromCreateTimer bool) {
 	}
 	msg := c.renderLocked()
 	eventID := c.eventID
+	if eventID == "" {
+		c.createTried = true
+	}
 	c.dirty = false
 	c.mu.Unlock()
 
@@ -411,96 +423,69 @@ func (c *ProgressCard) recordFlush(err error) {
 	c.mu.Unlock()
 }
 
-func (c *ProgressCard) applyEventLocked(ev ProgressEvent) {
-	at := ev.At
-	if at.IsZero() {
-		at = time.Now()
-	}
-	label := sanitizeProgressText(ev.Label)
-	detail := sanitizeProgressText(ev.Detail)
-	status := sanitizeProgressText(ev.Status)
-
+func (c *ProgressCard) applyEventLocked(ev ProgressEvent) bool {
 	switch ev.Kind {
-	case ProgressPhase:
-		if label != "" {
-			c.summary = label
-		}
-		c.appendEntryLocked(ProgressEntry{Label: label, Detail: detail, Status: status, At: at})
 	case ProgressToolStart:
-		if label != "" {
-			c.summary = "Running " + label
+		if c.running[ev.ID] != nil {
+			return false
 		}
-		// Omit raw command arguments; keep only safe redacted short detail.
-		if isCommandTool(ev.Label) {
+		detail := sanitizeProgressText(ev.Detail)
+		if isCommandTool(ev.Label) && !programName.MatchString(detail) {
 			detail = ""
 		}
-		c.appendEntryLocked(ProgressEntry{Label: label, Detail: detail, Status: "running", At: at})
+		entry := &ProgressEntry{Label: sanitizeProgressText(ev.Label), Detail: detail, Status: "running"}
+		c.running[ev.ID] = entry
+		c.steps++
+		c.entries = append(c.entries, entry)
+		if len(c.entries) > c.maxEntries {
+			c.overflow++
+			c.entries[0] = nil
+			c.entries = c.entries[1:]
+		}
 	case ProgressToolEnd:
-		st := status
-		if st == "" {
-			st = "done"
+		entry := c.running[ev.ID]
+		if entry == nil {
+			return false
 		}
-		if label != "" {
-			c.summary = fmt.Sprintf("%s (%s)", label, st)
+		delete(c.running, ev.ID)
+		entry.Status = "done"
+		if ev.Status == "error" {
+			entry.Status = "error"
+			entry.Error = sanitizeProgressText(ev.Detail)
 		}
-		if isCommandTool(ev.Label) {
-			detail = ""
-		}
-		c.appendEntryLocked(ProgressEntry{Label: label, Detail: detail, Status: st, At: at})
 	case ProgressPlanUpdated:
-		if len(ev.Todos) > 0 {
-			copied := make([]TodoItem, len(ev.Todos))
-			for i, item := range ev.Todos {
-				copied[i] = TodoItem{
-					Task:   sanitizeProgressText(item.Task),
-					Status: normalizeTodoStatus(item.Status),
-				}
+		c.todos = make([]TodoItem, len(ev.Todos))
+		for i, item := range ev.Todos {
+			c.todos[i] = TodoItem{
+				Task: sanitizeProgressText(item.Task), Status: normalizeTodoStatus(item.Status),
 			}
-			c.todos = copied
-		} else {
-			c.todos = nil
-		}
-		if label != "" {
-			c.summary = label
-		}
-	case ProgressWaiting:
-		if label != "" {
-			c.summary = "Waiting: " + label
-		} else {
-			c.summary = "Waiting..."
-		}
-		c.appendEntryLocked(ProgressEntry{Label: "waiting", Detail: detail, Status: "waiting", At: at})
-	case ProgressDone:
-		if label != "" {
-			c.summary = label
-		} else {
-			c.summary = "Done"
 		}
 	default:
-		if label != "" {
-			c.summary = label
-		}
-		c.appendEntryLocked(ProgressEntry{Label: label, Detail: detail, Status: status, At: at})
+		return false
 	}
+	return true
 }
 
-func (c *ProgressCard) appendEntryLocked(entry ProgressEntry) {
-	if entry.Label == "" && entry.Detail == "" {
-		return
+func (c *ProgressCard) currentSummaryLocked() string {
+	if c.done {
+		return c.summary
 	}
-	c.entries = append(c.entries, entry)
-	if len(c.entries) > c.maxEntries {
-		drop := len(c.entries) - c.maxEntries
-		c.overflow += drop
-		c.entries = append([]ProgressEntry(nil), c.entries[drop:]...)
+	for _, todo := range c.todos {
+		if todo.Status == "in_progress" && todo.Task != "" {
+			return todo.Task
+		}
 	}
+	if len(c.running) > 1 {
+		return fmt.Sprintf("Running %d tools", len(c.running))
+	}
+	for _, tool := range c.running {
+		return "Running " + tool.Label
+	}
+	return "Working…"
 }
 
 func (c *ProgressCard) renderLocked() FormattedMessage {
-	summary := c.summary
-	if summary == "" {
-		summary = "Working..."
-	}
+	summary := c.currentSummaryLocked()
 
 	if c.mode == ProgressModeMinimal {
 		return FormattedMessage{
@@ -532,20 +517,27 @@ func (c *ProgressCard) renderLocked() FormattedMessage {
 		fmt.Fprintf(&rich, "<em>%d earlier steps</em><br/>", c.overflow)
 	}
 	for i := 0; i < len(c.entries); {
-		step := c.entries[i]
+		step := *c.entries[i]
 		j := i + 1
-		for j < len(c.entries) && c.entries[j].Label == step.Label && c.entries[j].Status == step.Status && c.entries[j].Detail == step.Detail {
+		for step.Status != "running" && j < len(c.entries) && *c.entries[j] == step {
 			j++
 		}
-		fmt.Fprintf(&rich, "<code>%s</code>", html.EscapeString(step.Label))
+		mark := "✓"
+		switch step.Status {
+		case "running":
+			mark = "▶"
+		case "error":
+			mark = "✗"
+		}
+		fmt.Fprintf(&rich, "%s <code>%s</code>", mark, html.EscapeString(step.Label))
 		if j-i > 1 {
 			fmt.Fprintf(&rich, " ×%d", j-i)
 		}
-		if step.Status != "" && step.Status != "done" && step.Status != "ok" {
-			fmt.Fprintf(&rich, " · <em>%s</em>", html.EscapeString(step.Status))
-		}
 		if step.Detail != "" {
 			fmt.Fprintf(&rich, " · %s", html.EscapeString(step.Detail))
+		}
+		if step.Error != "" {
+			fmt.Fprintf(&rich, " · %s", html.EscapeString(step.Error))
 		}
 		rich.WriteString("<br/>")
 		i = j
@@ -569,6 +561,7 @@ func normalizeTodoStatus(s string) string {
 }
 
 var (
+	programName    = regexp.MustCompile(`^[A-Za-z0-9_.+-]+$`)
 	secretBearerRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-~+/]+=*`)
 	secretKVRe     = regexp.MustCompile(`(?i)\b(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\s,;]+`)
 )

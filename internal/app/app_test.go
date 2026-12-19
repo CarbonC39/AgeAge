@@ -130,6 +130,9 @@ model = "fake-model"
 api_key = "env:AGEAGE_TEST_MODEL_KEY"
 [tools]
 always = ["fs", "send_file"]
+[tools.bash]
+approval = "always"
+
 [sandbox]
 backend = "none"
 network = "allow"
@@ -556,6 +559,9 @@ func TestCheckConfigValidatesLocalPolicyAndMCP(t *testing.T) {
 	fakeSearchExecutables(t)
 	paths := testPaths(t)
 	base := `
+[tools.bash]
+approval = "always"
+
 [sandbox]
 backend = "none"
 network = "allow"
@@ -578,13 +584,15 @@ command = " "
 	}
 }
 
-func TestNetworkAndMultimodalChangesInvalidatePolicy(t *testing.T) {
+func TestToolSettingsInvalidatePolicy(t *testing.T) {
 	for name, change := range map[string]func(*config.Config){
 		"search allowed": func(c *config.Config) { c.WebSearch.AllowedDomains = []string{"example.org"} },
 		"search blocked": func(c *config.Config) { c.WebSearch.BlockedDomains = []string{"example.org"} },
 		"fetch":          func(c *config.Config) { c.WebFetch.AllowedDomains = []string{"example.org"} },
 		"browser":        func(c *config.Config) { c.Browser.AllowedDomains = []string{"example.org"} },
 		"multimodal":     func(c *config.Config) { c.Multimodal.Vision = true },
+		"bash approval":  func(c *config.Config) { c.Tools.Bash.Approval = "never" },
+		"bash patterns":  func(c *config.Config) { c.Tools.Bash.ExtraDangerous = []string{"kubectl delete *"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			var old, next config.Config

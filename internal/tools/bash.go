@@ -21,7 +21,7 @@ type bashArgs struct {
 }
 
 func NewBash(cfg sandbox.Config, roots *RootSet) policy.Tool {
-	meta := policy.ToolMeta{Name: "bash", Risk: policy.High, Network: cfg.Network != "deny", Timeout: 10 * time.Minute}
+	meta := policy.ToolMeta{Name: "bash", Network: cfg.Network != "deny", Timeout: 10 * time.Minute}
 	workDir := func(cwd string) (string, error) {
 		if cwd == "" && roots != nil {
 			cwd = roots.workDir

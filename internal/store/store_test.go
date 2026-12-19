@@ -562,6 +562,7 @@ func TestRoomReceiptMigrationFromV2(t *testing.T) {
 		DROP TABLE room_event_receipts;
 		CREATE TABLE room_event_receipts(event_id TEXT PRIMARY KEY);
 		INSERT INTO room_event_receipts VALUES ('retained'), ('expired');
+		ALTER TABLE sessions DROP COLUMN todos_json;
 		UPDATE schema_migrations SET version=2;
 	`)
 	must(t, err)
@@ -578,5 +579,39 @@ func TestRoomReceiptMigrationFromV2(t *testing.T) {
 	must(t, migrated.db.QueryRowContext(ctx, "SELECT count(*) FROM room_event_receipts").Scan(&count))
 	if count != 1 {
 		t.Fatalf("migrated receipts=%d", count)
+	}
+}
+
+func TestSessionTodosMigrationAndClear(t *testing.T) {
+	db, path, staged := openTestStore(t)
+	ctx := t.Context()
+	session := sessionFor(t, db, "room")
+	_, err := db.db.ExecContext(ctx, "ALTER TABLE sessions DROP COLUMN todos_json; UPDATE schema_migrations SET version = 3")
+	must(t, err)
+	must(t, db.Close())
+
+	db, err = Open(path, staged)
+	must(t, err)
+	defer db.Close()
+	check := func(want string) {
+		t.Helper()
+		got, found, err := db.FindSession(ctx, session.ID)
+		must(t, err)
+		if !found || got.TodosJSON != want {
+			t.Fatalf("found=%v todos=%q, want %q", found, got.TodosJSON, want)
+		}
+	}
+	check("[]")
+	const plan = `[{"task":"Review","status":"pending"}]`
+	must(t, db.SetSessionTodos(ctx, session.ID, plan))
+	check(plan)
+	must(t, db.ClearSession(ctx, session.ID))
+	check("[]")
+	must(t, db.SetSessionTodos(ctx, session.ID, plan))
+	must(t, db.RemoveSession(ctx, session.ID))
+	_, found, err := db.FindSession(ctx, session.ID)
+	must(t, err)
+	if found {
+		t.Fatal("removed session still exists")
 	}
 }

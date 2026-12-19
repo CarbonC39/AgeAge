@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"ageage/internal/shellrisk"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
@@ -30,6 +33,8 @@ type Config struct {
 	ConfigDir           string
 	ProtectedPaths      []string
 	DenyNetwork         bool
+	BashApproval        string
+	BashExtraDangerous  []string
 	CrossDomainSend     func(context.Context, string) bool
 	Rules               []Rule
 	PathFields          map[string][]PathField
@@ -51,6 +56,8 @@ type DispatchRequest struct {
 	RoomID, ThreadID, SessionID, RunID, ApproverID string
 	AllowedTools, ParentTools                      []string
 	Unattended, Cron                               bool
+	// OnExecute runs after approval and validation, just before invoking the tool.
+	OnExecute func()
 }
 
 type ToolDispatcher struct {
@@ -199,6 +206,7 @@ func prepareConfig(cfg *Config) error {
 		cfg.PathFields[name] = slices.Clone(fields)
 	}
 	cfg.Credentials = slices.Clone(cfg.Credentials)
+	cfg.BashExtraDangerous = slices.Clone(cfg.BashExtraDangerous)
 	if cfg.ApprovalTimeout <= 0 {
 		cfg.ApprovalTimeout = 2 * time.Minute
 	}
@@ -305,11 +313,30 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 	info.Meta.Name = req.Tool
 	if info.Meta.Risk == "" {
-		if req.Tool == "bash" {
-			info.Meta.Risk = High
-		} else {
-			info.Meta.Risk = Medium
+		info.Meta.Risk = Medium
+	}
+	var shell shellrisk.Result
+	if req.Tool == "bash" {
+		cwd, _ := args["cwd"].(string)
+		if cwd == "" {
+			cwd = cfg.WorkDir
 		}
+		shell = shellrisk.Classify(command, shellrisk.Options{
+			Home: cfg.HomeDir, WorkDir: cwd, WritableRoots: cfg.RW, ExtraPatterns: cfg.BashExtraDangerous,
+		})
+		if command == "" || strings.Contains(command, "{{cred:") {
+			shell.Dangerous = true
+			if !slices.Contains(shell.Reasons, "unanalyzable") {
+				shell.Reasons = append(shell.Reasons, "unanalyzable")
+			}
+		}
+		info.Meta.Risk = Medium
+		if shell.Dangerous {
+			info.Meta.Risk = High
+			slog.InfoContext(ctx, "Bash command flagged", "approval", cfg.BashApproval, "reasons", shell.Reasons)
+		}
+		// Bash grants always cover the full canonical arguments.
+		info.CanonicalScope = hash
 	}
 	if info.ActionLabel == "" {
 		info.ActionLabel = info.ActionKey
@@ -331,6 +358,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 		default:
 			info.Summary = info.ActionLabel
 		}
+	}
+	if shell.Dangerous {
+		info.Summary = "flagged: " + strings.Join(shell.Reasons, "; ") + "\n" + info.Summary
 	}
 	if cfg.CrossDomainSend != nil && cfg.CrossDomainSend(ctx, req.Tool) {
 		info.CrossDomain = true
@@ -413,6 +443,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 	scope.Unattended = scope.Unattended || req.Unattended || req.Cron
 	stage = "execution"
+	if req.OnExecute != nil {
+		req.OnExecute()
+	}
 	result, err = tool.Execute(WithCallerScope(ctx, scope), canonical)
 	if ctx.Err() != nil {
 		return ToolResult{}, contextFailure(ctx.Err())
@@ -453,11 +486,17 @@ func (cfg Config) evaluate(info ActionInfo, paths []checkedPath, command string)
 		}
 		return rule.Action
 	}
+	if meta.Name == "bash" {
+		if cfg.BashApproval == "never" || cfg.BashApproval == "dangerous" && meta.Risk != High {
+			return Allow
+		}
+		return Ask
+	}
 	if meta.Name == "memory_write" || meta.Name == "context_update" {
 		return Allow
 	}
 	if (meta.ReadOnly || meta.Name == "ask_user") && !meta.Network && !meta.SensitiveData && !meta.UntrustedMCP &&
-		!info.CrossDomain && meta.Name != "bash" {
+		!info.CrossDomain {
 		return Allow
 	}
 	return Ask

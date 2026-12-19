@@ -261,7 +261,7 @@ ro = ["$DATA/notes/ref"]
 	}
 	must(t, os.Chmod(p.RuntimeDir, 0700))
 	cfg.Sandbox = SandboxConfig{Backend: "none", Network: "allow"}
-	cfg.Tools = ToolsConfig{}
+	cfg.Tools = ToolsConfig{Bash: BashConfig{Approval: "always"}}
 	cfg.LLM.APIKey = ""
 	issues = Check(p, cfg, &ExtSnapshot{}, func(*Config) error {
 		t.Error("probe called for disabled sandbox")

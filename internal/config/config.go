@@ -64,10 +64,16 @@ type MatrixConfig struct {
 }
 
 type ToolsConfig struct {
-	DenyNetwork  bool     `toml:"deny_network"`
-	Always       []string `toml:"always"`
-	OnDemand     []string `toml:"on_demand"`
-	MaxOpenPacks int      `toml:"max_open_packs"`
+	DenyNetwork  bool       `toml:"deny_network"`
+	Always       []string   `toml:"always"`
+	OnDemand     []string   `toml:"on_demand"`
+	MaxOpenPacks int        `toml:"max_open_packs"`
+	Bash         BashConfig `toml:"bash"`
+}
+
+type BashConfig struct {
+	Approval       string   `toml:"approval"`
+	ExtraDangerous []string `toml:"extra_dangerous"`
 }
 
 type SandboxConfig struct {
@@ -179,7 +185,7 @@ func Load(paths InstancePaths) (*Config, error) {
 	cfg := &Config{
 		LLM:        LLMConfig{Provider: "openai"},
 		Matrix:     MatrixConfig{ProgressCard: "details"},
-		Tools:      ToolsConfig{MaxOpenPacks: 2},
+		Tools:      ToolsConfig{MaxOpenPacks: 2, Bash: BashConfig{Approval: "dangerous"}},
 		Sandbox:    SandboxConfig{Backend: "bwrap", Network: "deny"},
 		Memory:     MemoryConfig{Preload: true, MaxBytes: 6144, ContextMaxChars: 2000},
 		Storage:    StorageConfig{StagedMaxBytes: 512 << 20, StagedTTLDays: 30, RoomLogMaxPerRoom: 10000},
@@ -220,11 +226,20 @@ func (c *Config) validate() error {
 	}{
 		{"llm.provider", c.LLM.Provider, []string{"openai", "gemini"}},
 		{"matrix.progress_card", c.Matrix.ProgressCard, []string{"details", "minimal", "off"}},
+		{"tools.bash.approval", c.Tools.Bash.Approval, []string{"dangerous", "always", "never"}},
 		{"sandbox.backend", c.Sandbox.Backend, []string{"bwrap", "none"}},
 		{"sandbox.network", c.Sandbox.Network, []string{"allow", "deny"}},
 	} {
 		if !slices.Contains(field.values, field.value) {
 			return fmt.Errorf("%s must be one of %s", field.key, strings.Join(field.values, ", "))
+		}
+	}
+	if c.Sandbox.Backend == "none" && c.Tools.Bash.Approval != "always" {
+		return errors.New("tools.bash.approval must be always when sandbox.backend is none")
+	}
+	for _, pattern := range c.Tools.Bash.ExtraDangerous {
+		if strings.TrimSpace(pattern) == "" {
+			return errors.New("tools.bash.extra_dangerous patterns must be nonempty")
 		}
 	}
 	for name, model := range c.LLM.Tiers {

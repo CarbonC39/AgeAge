@@ -8,6 +8,14 @@ Always-on tools stay minimal to keep schema overhead low and prompt cache hit ra
 - `send_file`: send a local file or session `attachment:att-...` to the current room/thread
 - `memory`: `memory_read`, `memory_write`, `chat_history`
 - `open_pack(name)`: load an on-demand tool pack, skill, workflow, or MCP server by exact name
+- `update_todos(items)`: replace the current session plan
+
+## Progress & Todos
+Matrix uses typing while the agent works. A progress card can appear after two seconds once the run records a tool call or todo list. The card shows the current task and updates each tool step in place.
+
+Unfinished todos carry over to the next turn. `!clear` and session removal discard the plan. When every item is done, the runtime clears the plan after progress delivery. The runtime can prompt the model once to continue if it ran a tool after updating the plan in that turn and its draft answer ends without a question.
+
+`!status` reports room or thread activity, prompt cache usage, Matrix sync, and disk usage. It shows the time of the most recent daemon error when available.
 
 ## Packs & Skills (`open_pack`)
 - Call `open_pack(name)` before using on-demand packs (`interact`, `cron`, `workflow`, `delegate`, `browser`) or MCP servers.

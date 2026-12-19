@@ -43,16 +43,14 @@ type testSend struct {
 }
 
 type testTransport struct {
-	reactionAck <-chan struct{}
-	response    *mautrix.RespSync
-	pending     *mautrix.RespSync
-	since       string
-	sends       chan testSend
-	events      map[id.EventID]*event.Event
-	joins       []id.RoomID
-	leaves      []id.RoomID
-	removed     chan id.EventID
-	typing      chan bool
+	response *mautrix.RespSync
+	pending  *mautrix.RespSync
+	since    string
+	sends    chan testSend
+	events   map[id.EventID]*event.Event
+	joins    []id.RoomID
+	leaves   []id.RoomID
+	typing   chan bool
 }
 
 func (m *testTransport) FullSyncRequest(_ context.Context, req mautrix.ReqSync) (*mautrix.RespSync, error) {
@@ -75,18 +73,9 @@ func (m *testTransport) GetEvent(_ context.Context, _ id.RoomID, eventID id.Even
 }
 func (m *testTransport) SendMessageEvent(_ context.Context, _ id.RoomID, typ event.Type, payload any, extras ...mautrix.ReqSendEvent) (*mautrix.RespSendEvent, error) {
 	m.sends <- testSend{typ, payload, extras[0].TransactionID}
-	if typ == event.EventReaction {
-		if m.reactionAck != nil {
-			<-m.reactionAck
-		}
-		return &mautrix.RespSendEvent{EventID: "$reaction"}, nil
-	}
 	return &mautrix.RespSendEvent{EventID: "$reply"}, nil
 }
-func (m *testTransport) RedactEvent(_ context.Context, _ id.RoomID, eventID id.EventID, _ ...mautrix.ReqRedact) (*mautrix.RespSendEvent, error) {
-	m.removed <- eventID
-	return &mautrix.RespSendEvent{}, nil
-}
+
 func (m *testTransport) UserTyping(_ context.Context, _ id.RoomID, typing bool, _ time.Duration) (*mautrix.RespTyping, error) {
 	m.typing <- typing
 	return &mautrix.RespTyping{}, nil
@@ -175,7 +164,7 @@ func newRig(t *testing.T, adjust func(*EngineOptions)) *testRig {
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, db.Close()) })
 	rt := &testRuntime{turns: make(chan TurnInput, 64)}
-	tr := &testTransport{sends: make(chan testSend, 128), removed: make(chan id.EventID, 64), typing: make(chan bool, 128)}
+	tr := &testTransport{sends: make(chan testSend, 128), typing: make(chan bool, 128)}
 	opts := EngineOptions{
 		Store: db, Transport: tr, Runtime: rt, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Config: config.MatrixConfig{
@@ -548,9 +537,7 @@ func TestStopBypassesBusySession(t *testing.T) {
 	if got := receive(t, r.tr.typing); !got {
 		t.Fatal("typing did not start")
 	}
-	if send := receive(t, r.tr.sends); send.typ != event.EventReaction {
-		t.Fatalf("missing pending reaction: %+v", send)
-	}
+	noValue(t, r.tr.sends)
 	r.sync(t, 3, textEvent(t, "$clear-busy", testUser, "!clear"))
 	if got := waitMessage(t, r)["body"]; got != "This session is busy. Use !stop first." {
 		t.Fatalf("busy clear reply = %q", got)
@@ -560,8 +547,8 @@ func TestStopBypassesBusySession(t *testing.T) {
 		t.Fatalf("stop reply = %q", got)
 	}
 	closeTestEngine(t, r.e)
-	if r.rt.stop.Load() != 1 || receive(t, r.tr.removed) != "$reaction" || receive(t, r.tr.typing) {
-		t.Fatal("cancellation did not clear typing and reaction state")
+	if r.rt.stop.Load() != 1 || receive(t, r.tr.typing) {
+		t.Fatal("cancellation did not clear typing state")
 	}
 }
 
@@ -963,7 +950,7 @@ func TestProgressAndChunkedFinalReply(t *testing.T) {
 	r := newRig(t, func(opts *EngineOptions) { opts.Config.ProgressCard = "minimal" })
 	finish := make(chan struct{})
 	r.rt.run = func(ctx context.Context, input TurnInput) (TurnOutput, error) {
-		input.Progress(ProgressEvent{Kind: ProgressPhase, Label: "Testing"})
+		input.Progress(ProgressEvent{Kind: ProgressToolStart, ID: "test", Label: "grep"})
 		select {
 		case <-finish:
 			return TurnOutput{Text: `$\to$` + "\n" + strings.Repeat("x", DefaultMaxMessageBytes)}, nil
@@ -1219,29 +1206,12 @@ func TestExpiredAnswerGetsFeedback(t *testing.T) {
 	}
 }
 
-func TestLateReactionAckStillRedacted(t *testing.T) {
-	r := newRig(t, nil)
-	r.sync(t, 2)
-	ack := make(chan struct{})
-	r.tr.reactionAck = ack
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	finish := r.e.pendingReaction(ctx, TurnInput{RoomID: testRoom, EventID: "$late"})
-	receive(t, r.tr.sends)
-	finish()
-	cancel()
-	close(ack)
-	if got := receive(t, r.tr.removed); got != "$reaction" {
-		t.Fatalf("redacted %s", got)
-	}
-}
-
 func TestStatusOnlyReportsCurrentThread(t *testing.T) {
 	r := newRig(t, nil)
 	r.sync(t, 2)
 	r.sync(t, 2, textEvent(t, "$status", testUser, "!status"))
 	msg := waitMessage(t, r)
-	if msg["body"] != "AgeAge · Ready" || msg["formatted_body"] != "<strong>AgeAge</strong> · Ready" {
+	if !strings.HasPrefix(msg["body"].(string), "AgeAge · Ready\n") || !strings.Contains(msg["formatted_body"].(string), "<br/>Sync · Connected") {
 		t.Fatalf("unexpected room status: %v", msg)
 	}
 }

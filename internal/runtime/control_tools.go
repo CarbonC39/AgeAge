@@ -39,8 +39,7 @@ func (t controlTool) Execute(ctx context.Context, raw json.RawMessage) (policy.T
 
 const OpenPackToolName = "open_pack"
 
-// TodoTool and DelegateTool are the controls mounted by the built-in packs.
-func TodoTool() policy.Tool     { return todoUpdater }
+// DelegateTool is mounted by the delegate pack.
 func DelegateTool() policy.Tool { return newDelegateTool() }
 
 var packLoader = controlTool{
@@ -85,10 +84,10 @@ var packLoader = controlTool{
 }
 
 var todoUpdater = controlTool{
-	name: "update_todos", description: "Replace the active run's todo list.",
+	name: "update_todos", description: "Replace the current todo list.",
 	meta:   policy.ToolMeta{ReadOnly: true, Idempotent: true, Risk: policy.Low},
 	schema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","description":"Complete replacement list of todos.","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["task","status"],"properties":{"task":{"type":"string","minLength":1,"description":"Work item to complete."},"status":{"type":"string","description":"Current progress of the work item.","enum":["pending","in_progress","done"]}}}}}}`),
-	execute: func(_ context.Context, caller *toolContext, raw json.RawMessage) (policy.ToolResult, error) {
+	execute: func(ctx context.Context, caller *toolContext, raw json.RawMessage) (policy.ToolResult, error) {
 		var args struct {
 			Items []TodoItem `json:"items"`
 		}
@@ -98,6 +97,15 @@ var todoUpdater = controlTool{
 		for _, item := range args.Items {
 			if strings.TrimSpace(item.Task) == "" || !slices.Contains([]string{"pending", "in_progress", "done"}, item.Status) {
 				return policy.ToolResult{}, invalidControl("Each todo needs a task and a valid status.")
+			}
+		}
+		if run := caller.run; run.handle != nil {
+			data, err := json.Marshal(args.Items)
+			if err != nil {
+				return policy.ToolResult{}, err
+			}
+			if err := run.engine.store.SetSessionTodos(ctx, run.scope.SessionID, string(data)); err != nil {
+				return policy.ToolResult{}, err
 			}
 		}
 		caller.effect.todos, caller.effect.plan = args.Items, true

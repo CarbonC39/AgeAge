@@ -23,11 +23,12 @@ type runState struct {
 	requester string
 	depth     int
 
-	history []historyRecord
-	system  string
-	todos   []TodoItem
-	vision  *visionGuard
-	budget  *runBudget
+	history                    []historyRecord
+	system                     string
+	todos                      []TodoItem
+	planUpdated, toolAfterPlan bool
+	vision                     *visionGuard
+	budget                     *runBudget
 
 	pendingFinal *llm.Message
 
@@ -193,7 +194,7 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			s.pendingFinal = nil
 		}
 	}()
-	nudges := 0
+	nudged := false
 
 	for result.Iterations < iterationLimit {
 		if _, err := s.drain(ctx); err != nil {
@@ -237,7 +238,6 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			Model: e.model, Messages: prompt, Tools: defs, MaxTokens: e.outputTokens, Temperature: &e.temperature,
 		}, s.budget, true, func() {
 			result.Iterations++
-			s.emit(s.progress.OnPhase, ProgressEvent{Label: "Thinking"})
 		})
 		if err != nil {
 			var empty *EmptyResponseError
@@ -292,8 +292,8 @@ func (s *runState) loop(ctx context.Context, iterationLimit int, fixed map[strin
 			if accepted > 0 {
 				continue
 			}
-		} else if result.Iterations < iterationLimit && !overBudget && pendingTodos(s.todos) && nudges < 2 {
-			nudges++
+		} else if result.Iterations < iterationLimit && !overBudget && !nudged && s.shouldNudge(text) {
+			nudged = true
 			s.pendingFinal = &message
 			continue
 		} else if err := s.appendAssistant(ctx, message); err != nil {
@@ -311,6 +311,11 @@ func (s *runState) appendAssistant(ctx context.Context, message llm.Message) err
 	return s.append(ctx, historyRecord{
 		row: store.Message{TurnID: s.turnID, Kind: "assistant"}, msg: message,
 	})
+}
+
+func (s *runState) shouldNudge(text string) bool {
+	text = strings.TrimSpace(text)
+	return s.toolAfterPlan && pendingTodos(s.todos) && !strings.HasSuffix(text, "?") && !strings.HasSuffix(text, "？")
 }
 
 func pendingTodos(todos []TodoItem) bool {
@@ -447,9 +452,7 @@ func (e *Engine) sessionTools(ctx context.Context, session store.Session) (map[s
 	}
 	delete(active, "finish_task")
 	active["open_pack"] = mountedTool{tool: packLoader}
-	if _, ok := active["update_todos"]; ok || e.packs.always["interact"] != nil || slices.Contains(opened, "interact") {
-		active["update_todos"] = mountedTool{tool: todoUpdater, pack: "interact"}
-	}
+	active["update_todos"] = mountedTool{tool: todoUpdater}
 	if _, ok := active["delegate"]; ok || e.packs.always["delegate"] != nil || slices.Contains(opened, "delegate") {
 		active["delegate"] = mountedTool{tool: e.delegateTool, pack: "delegate"}
 	}

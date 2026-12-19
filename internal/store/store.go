@@ -22,7 +22,7 @@ import (
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 3
+const schemaVersion = 4
 
 var ErrNotFound = errors.New("record not found")
 
@@ -136,6 +136,12 @@ func (s *Store) initialize(ctx context.Context) error {
 			`); err != nil {
 				return err
 			}
+			version = 3
+		}
+		if version == 3 {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'"); err != nil {
+				return err
+			}
 			_, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", schemaVersion, now())
 			return err
 		}
@@ -205,19 +211,19 @@ func requireChanged(result sql.Result, err error) error {
 }
 
 type Session struct {
-	ID, RoomID, ThreadID, DisplayName string
-	IsActive                          bool
-	ContextMD, OpenedPacksJSON        string
-	ClearedAfterIngestSeq             int64
-	CreatedAt, UpdatedAt              int64
+	ID, RoomID, ThreadID, DisplayName     string
+	IsActive                              bool
+	ContextMD, OpenedPacksJSON, TodosJSON string
+	ClearedAfterIngestSeq                 int64
+	CreatedAt, UpdatedAt                  int64
 }
 
-const sessionColumns = "id, room_id, thread_id, display_name, is_active, context_md, opened_packs_json, cleared_after_ingest_seq, created_at, updated_at"
+const sessionColumns = "id, room_id, thread_id, display_name, is_active, context_md, opened_packs_json, todos_json, cleared_after_ingest_seq, created_at, updated_at"
 
 func scanSession(row scanner) (Session, error) {
 	var v Session
 	err := row.Scan(&v.ID, &v.RoomID, &v.ThreadID, &v.DisplayName, &v.IsActive, &v.ContextMD,
-		&v.OpenedPacksJSON, &v.ClearedAfterIngestSeq, &v.CreatedAt, &v.UpdatedAt)
+		&v.OpenedPacksJSON, &v.TodosJSON, &v.ClearedAfterIngestSeq, &v.CreatedAt, &v.UpdatedAt)
 	return v, err
 }
 
@@ -274,6 +280,10 @@ func (s *Store) SwitchSession(ctx context.Context, roomID, threadID, id string) 
 	})
 }
 
+func (s *Store) SetSessionTodos(ctx context.Context, id, todosJSON string) error {
+	return requireChanged(s.db.ExecContext(ctx, "UPDATE sessions SET todos_json = ?, updated_at = ? WHERE id = ?", todosJSON, now(), id))
+}
+
 func (s *Store) RemoveSession(ctx context.Context, id string) error {
 	s.pinMu.Lock()
 	defer s.pinMu.Unlock()
@@ -289,7 +299,7 @@ func (s *Store) ClearSession(ctx context.Context, id string) error {
 	s.pinMu.Lock()
 	defer s.pinMu.Unlock()
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := requireChanged(tx.ExecContext(ctx, `UPDATE sessions SET context_md = '', opened_packs_json = '[]',
+		if err := requireChanged(tx.ExecContext(ctx, `UPDATE sessions SET context_md = '', opened_packs_json = '[]', todos_json = '[]',
 			cleared_after_ingest_seq = MAX(cleared_after_ingest_seq, COALESCE(
 				(SELECT MAX(ingest_seq) FROM room_log WHERE room_id = sessions.room_id), 0)),
 			updated_at = ? WHERE id = ?`, now(), id)); err != nil {

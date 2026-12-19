@@ -50,6 +50,7 @@ func (e *Engine) RunSubAgent(ctx context.Context, req SubAgentRequest) (string, 
 		scope, active, budget, admin = parent.scope, caller.active, parent.budget, parent.admin
 		depth = parent.depth + 1
 		req.Progress = parent.progress
+		req.Progress.OnPlanUpdated = nil
 	} else {
 		if depth > e.maxDepth {
 			return "", ErrDelegateDepth

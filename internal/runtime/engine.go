@@ -183,9 +183,10 @@ func positiveOr(value, fallback int) int {
 }
 
 type ProgressEvent struct {
-	Label, Detail, Status string
-	Todos                 []TodoItem
-	At                    time.Time
+	ID, Label, Detail, Status string
+	Todos                     []TodoItem
+	Restored                  bool // The todo list was loaded from the session.
+	At                        time.Time
 }
 
 type ProgressCallbacks struct {
@@ -245,13 +246,30 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (result TurnResul
 	run.requester = req.RequesterID
 	defer run.releaseFiles()
 	defer func() {
-		event := ProgressEvent{Label: "Run finished", Status: "done"}
-		if err != nil {
+		event := ProgressEvent{Status: "done"}
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			event.Status = "cancelled"
+		case err != nil:
 			event.Status = "error"
-			event.Detail = truncateUTF8(err.Error(), 240)
+			event.Detail = RunFailure(err).Message
 		}
 		run.emit(run.progress.OnDone, event)
+		if len(run.todos) > 0 && !pendingTodos(run.todos) {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if clearErr := e.store.SetSessionTodos(cleanup, req.SessionID, "[]"); clearErr != nil {
+				err = errors.Join(err, clearErr)
+			}
+		}
 	}()
+	if err := json.Unmarshal([]byte(session.TodosJSON), &run.todos); err != nil {
+		run.todos = nil
+		return result, fmt.Errorf("decode session todos: %w", err)
+	}
+	if len(run.todos) > 0 {
+		run.emit(run.progress.OnPlanUpdated, ProgressEvent{Todos: slices.Clone(run.todos), Restored: true})
+	}
 	run.history, err = e.loadHistory(ctx, req.SessionID)
 	if err != nil {
 		return result, err

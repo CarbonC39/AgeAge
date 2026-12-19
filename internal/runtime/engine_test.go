@@ -142,8 +142,7 @@ func TestRuntimeNudgesOnlyOpenTodos(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			s, session, _ := runtimeStore(t)
 			calls, plans := 0, 0
-			catalog := NewPackCatalog(PackCatalogOptions{Store: s, Always: map[string]Pack{"interact": {}}})
-			e := newTestEngine(t, EngineOptions{Store: s, Packs: catalog, Client: modelFunc(func(_ context.Context, req llm.ChatRequest) (*llm.Response, error) {
+			e := newTestEngine(t, EngineOptions{Store: s, Packs: lookupPack(s), Client: modelFunc(func(_ context.Context, req llm.ChatRequest) (*llm.Response, error) {
 				calls++
 				if _, err := json.Marshal(req); err != nil {
 					t.Fatalf("invalid model request: %v", err)
@@ -154,7 +153,10 @@ func TestRuntimeNudgesOnlyOpenTodos(t *testing.T) {
 				if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "<todos>") {
 					t.Fatal("missing todo tail")
 				}
-				if calls > 2 {
+				if calls == 2 {
+					return toolCalls(modelCall("lookup", "lookup", "{}")), nil
+				}
+				if calls > 3 {
 					tail := req.Messages[len(req.Messages)-1]
 					draft := req.Messages[len(req.Messages)-2]
 					if tail.Role != "user" || !strings.Contains(tail.Content, todoReminder) ||
@@ -175,7 +177,7 @@ func TestRuntimeNudgesOnlyOpenTodos(t *testing.T) {
 			}})
 			want := 4
 			if status == "done" {
-				want = 2
+				want = 3
 			}
 			if err != nil || result.Text != fmt.Sprintf("Candidate %d", want) || calls != want || plans != 1 {
 				t.Fatalf("result=%+v error=%v calls=%d plans=%d", result, err, calls, plans)

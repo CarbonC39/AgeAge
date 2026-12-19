@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net/url"
 	"slices"
 	"strings"
@@ -541,7 +542,13 @@ func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (For
 			}
 		}
 		e.mu.Unlock()
-		return FormattedMessage{Body: "AgeAge · " + state, HTML: "<strong>AgeAge</strong> · " + state}, nil
+		var status StatusMetrics
+		if provider, ok := e.runtime.(interface {
+			StatusMetrics(context.Context) StatusMetrics
+		}); ok {
+			status = provider.StatusMetrics(ctx)
+		}
+		return formatStatus(state, e.SyncStatus(), status), nil
 	case "reload":
 		e.reloadMu.Lock()
 		defer e.reloadMu.Unlock()
@@ -691,6 +698,57 @@ func findSession(sessions []store.Session, arg string) (store.Session, bool) {
 		}
 	}
 	return selected, selected.ID != ""
+}
+
+// StatusMetrics contains daemon metrics safe to display in a Matrix room.
+type StatusMetrics struct {
+	Available, StorageAvailable  bool
+	LastPromptTokens, ActiveRuns int
+	CacheHitRatio                float64
+	DiskBytes, StagedBytes       int64
+	RecentErrorAt                time.Time
+}
+
+func formatStatus(state string, sync SyncStatus, status StatusMetrics) FormattedMessage {
+	syncState := "Offline"
+	if sync.Connected {
+		syncState = "Connected"
+	}
+	if !sync.LastSyncAt.IsZero() {
+		syncState += " · last sync " + sync.LastSyncAt.UTC().Format(time.RFC3339)
+	}
+	usage := "cache_hit_ratio unavailable · last_prompt_tokens unavailable"
+	if status.Available {
+		usage = fmt.Sprintf("cache_hit_ratio %.2f · last_prompt_tokens %d · %d active runs",
+			status.CacheHitRatio, status.LastPromptTokens, status.ActiveRuns)
+	}
+	disk := "Disk usage unavailable"
+	if status.StorageAvailable {
+		disk = fmt.Sprintf("Disk %s · staged %s", formatByteSize(status.DiskBytes), formatByteSize(status.StagedBytes))
+	}
+	recent := "Recent errors · none"
+	if !status.RecentErrorAt.IsZero() {
+		recent = "Recent error · daemon operation failed at " + status.RecentErrorAt.UTC().Format(time.RFC3339)
+	}
+	lines := []string{" · " + state, usage, "Sync · " + syncState, disk, recent}
+	body := "AgeAge" + strings.Join(lines, "\n")
+	for i, line := range lines {
+		lines[i] = html.EscapeString(line)
+	}
+	return FormattedMessage{Body: body, HTML: "<strong>AgeAge</strong>" + strings.Join(lines, "<br/>")}
+}
+
+func formatByteSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit && exp < 3; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGT"[exp])
 }
 
 // RequestError contains only diagnostics the callback has cleared for the room.

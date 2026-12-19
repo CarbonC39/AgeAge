@@ -108,7 +108,7 @@ func (m *ApprovalManager) register(req ApprovalRequest, isCurrent func() bool) (
 		}
 	}
 	req.CreatedAt = time.Now()
-	req.AllowAlways = req.AllowAlways && req.Tool != "bash" && req.ActionKey != "" && req.CanonicalScope != ""
+	req.AllowAlways = req.AllowAlways && req.ActionKey != "" && req.CanonicalScope != ""
 	m.pending[req.RequestID] = &pendingApproval{request: req, done: make(chan struct{})}
 	return req, nil
 }

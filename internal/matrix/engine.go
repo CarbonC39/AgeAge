@@ -73,7 +73,6 @@ type Transport interface {
 	JoinRoomByID(context.Context, id.RoomID) (*mautrix.RespJoinRoom, error)
 	GetEvent(context.Context, id.RoomID, id.EventID) (*event.Event, error)
 	SendMessageEvent(context.Context, id.RoomID, event.Type, any, ...mautrix.ReqSendEvent) (*mautrix.RespSendEvent, error)
-	RedactEvent(context.Context, id.RoomID, id.EventID, ...mautrix.ReqRedact) (*mautrix.RespSendEvent, error)
 	UserTyping(context.Context, id.RoomID, bool, time.Duration) (*mautrix.RespTyping, error)
 }
 

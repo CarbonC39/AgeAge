@@ -361,7 +361,7 @@ func progressCallbacks(send func(matrix.ProgressEvent), scrub func(string) strin
 	}
 	convert := func(kind matrix.ProgressEventKind) func(runtime.ProgressEvent) {
 		return func(event runtime.ProgressEvent) {
-			progress := matrix.ProgressEvent{Kind: kind, Label: scrub(event.Label), Detail: scrub(event.Detail), Status: scrub(event.Status), At: event.At}
+			progress := matrix.ProgressEvent{Kind: kind, ID: event.ID, Label: scrub(event.Label), Detail: scrub(event.Detail), Status: scrub(event.Status), Restored: event.Restored, At: event.At}
 			for _, todo := range event.Todos {
 				progress.Todos = append(progress.Todos, matrix.TodoItem{Task: scrub(todo.Task), Status: scrub(todo.Status)})
 			}
@@ -371,6 +371,29 @@ func progressCallbacks(send func(matrix.ProgressEvent), scrub func(string) strin
 	return runtime.ProgressCallbacks{OnPhase: convert(matrix.ProgressPhase), OnToolStart: convert(matrix.ProgressToolStart),
 		OnToolEnd: convert(matrix.ProgressToolEnd), OnPlanUpdated: convert(matrix.ProgressPlanUpdated),
 		OnWaiting: convert(matrix.ProgressWaiting), OnDone: convert(matrix.ProgressDone)}
+}
+
+func (cb matrixCallbacks) StatusMetrics(ctx context.Context) matrix.StatusMetrics {
+	var metrics matrix.StatusMetrics
+	if recent := cb.lastError.Load(); recent != nil {
+		metrics.RecentErrorAt = recent.At
+	}
+	s, release, err := cb.lease()
+	if err != nil {
+		return metrics
+	}
+	defer release()
+	usage := cb.llmStatus(s)
+	metrics.Available = true
+	metrics.CacheHitRatio, metrics.LastPromptTokens = usage.CacheHitRatio, usage.LastPromptTokens
+	metrics.ActiveRuns = s.runtime.ActiveCount()
+	disk, err := cb.storageStatus(ctx, s)
+	if err == nil {
+		metrics.StorageAvailable = true
+		metrics.DiskBytes = disk.DBBytes + disk.MemoryBytes + disk.StagedBytes
+		metrics.StagedBytes = disk.StagedBytes
+	}
+	return metrics
 }
 
 func (cb matrixCallbacks) StopSession(id string) bool {

@@ -68,9 +68,8 @@ var builtinPackSpecs = map[string]builtinPackSpec{
 		}},
 		member("chat_history", func(b builtinBindings) policy.Tool { return tools.NewChatHistory(b.app.db) }),
 	}},
-	"interact": {"Ask for input and update the current plan.", []builtinMember{
+	"interact": {"Ask for input.", []builtinMember{
 		member("ask_user", func(b builtinBindings) policy.Tool { return tools.NewAskUser(b.app.askUser) }),
-		member("update_todos", func(builtinBindings) policy.Tool { return runtime.TodoTool() }),
 	}},
 	"cron": {"Manage scheduled jobs.", []builtinMember{
 		{[]string{"cron_list", "cron_upsert", "cron_manage"}, func(b builtinBindings) []policy.Tool { return b.app.scheduler.Tools() }},

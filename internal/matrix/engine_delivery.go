@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ageage/internal/store"
@@ -165,10 +166,31 @@ func (e *Engine) runTurn(slot *runSlot, job turnJob) {
 
 	cardCtx, cancelCard := context.WithCancel(ctx)
 	card := e.progressCard(cardCtx, input)
-	input.Progress = card.Record
-	card.Record(ProgressEvent{Kind: ProgressPhase, Label: "Working..."})
 	stopTyping := e.startTyping(input.RoomID)
-	stopReaction := e.pendingReaction(ctx, input)
+	var finishOnce sync.Once
+	finishCard := func(ev ProgressEvent) {
+		finishOnce.Do(func() {
+			stopTyping()
+			cancelCard()
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cancel()
+			var summary string
+			switch {
+			case ctx.Err() != nil || ev.Status == "cancelled":
+				summary = "Cancelled"
+			case ev.Status == "error":
+				summary = "Failed · " + ev.Detail
+			}
+			card.Finish(cleanup, summary)
+		})
+	}
+	input.Progress = func(ev ProgressEvent) {
+		if ev.Kind == ProgressDone {
+			finishCard(ev)
+		} else {
+			card.Record(ev)
+		}
+	}
 
 	var output TurnOutput
 	if job.command.Name == "retry" {
@@ -177,19 +199,15 @@ func (e *Engine) runTurn(slot *runSlot, job turnJob) {
 		output, err = e.runtime.SubmitTurn(ctx, input)
 	}
 
-	cancelCard()
-	stopTyping()
-	summary := "Done"
-	switch {
-	case ctx.Err() != nil:
-		summary = "Cancelled"
-	case err != nil:
-		summary = "Failed"
+	ev := ProgressEvent{}
+	if err != nil {
+		ev.Status, ev.Detail = "error", "Run could not complete."
+		var public *RequestError
+		if errors.As(err, &public) {
+			ev.Detail = public.Message
+		}
 	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	stopReaction()
-	card.Finish(cleanup, summary)
+	finishCard(ev)
 	if ctx.Err() != nil {
 		return
 	}
@@ -360,48 +378,6 @@ func (e *Engine) progressCard(ctx context.Context, input TurnInput) *ProgressCar
 			return err
 		},
 	})
-}
-
-// The sender owns the event ID until redaction, even if progress cleanup
-// or the turn finishes before the homeserver acknowledges the reaction.
-func (e *Engine) pendingReaction(ctx context.Context, input TurnInput) func() {
-	finished := make(chan struct{})
-	e.workers.Add(1)
-	go func() {
-		defer e.workers.Done()
-		select {
-		case <-finished:
-			return
-		case <-ctx.Done():
-			return
-		default:
-		}
-		content := event.ReactionEventContent{RelatesTo: event.RelatesTo{
-			Type: event.RelAnnotation, EventID: id.EventID(input.EventID), Key: "⏳",
-		}}
-		base := context.WithoutCancel(ctx)
-		sendCtx, cancelSend := context.WithTimeout(base, cleanupTimeout)
-		eventID, err := e.send(sendCtx, input.RoomID, event.EventReaction, transactionID(input.RoomID, input.EventID, "pending"), content)
-		cancelSend()
-		if err != nil {
-			e.logger.Debug("Matrix pending reaction failed", "room_id", input.RoomID, "error", err)
-			return
-		}
-		select {
-		case <-finished:
-		case <-ctx.Done():
-		}
-		cleanup, cancel := context.WithTimeout(base, cleanupTimeout)
-		defer cancel()
-		if e.checkRoom(cleanup, input.RoomID) != nil {
-			return
-		}
-		_, err = e.transport.RedactEvent(cleanup, id.RoomID(input.RoomID), id.EventID(eventID), mautrix.ReqRedact{TxnID: transactionID(input.RoomID, input.EventID, "pending-clear")})
-		if err != nil {
-			e.logger.Warn("Matrix reaction cleanup failed", "room_id", input.RoomID, "event_id", eventID, "error", err)
-		}
-	}()
-	return func() { close(finished) }
 }
 
 func (e *Engine) startTyping(roomID string) func() {

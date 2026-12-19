@@ -93,6 +93,21 @@ func fileSize(path string) int64 {
 	return 0
 }
 
+func (a *application) llmStatus(s *snapshot) LLMStatus {
+	ratio, _ := s.usage.CacheHitRatio()
+	return LLMStatus{s.cfg.LLM.Provider, a.secrets.scrub(s.cfg.LLM.Model), positive(s.cfg.LLM.ContextWindow, 131072),
+		s.usage.LastPromptTokens(), ratio}
+}
+
+func (a *application) storageStatus(ctx context.Context, s *snapshot) (StorageStatus, error) {
+	files, bytes, err := a.db.StagedUsage(ctx)
+	return StorageStatus{
+		DBBytes:          fileSize(a.paths.DBFile()) + fileSize(a.paths.DBFile()+"-wal"),
+		StagedQuotaBytes: s.cfg.Storage.StagedMaxBytes, MemoryBytes: fileSize(a.paths.MemoryFile()),
+		StagedBytes: bytes, StagedFiles: files,
+	}, err
+}
+
 func (h controlHandler) Status(ctx context.Context) (any, error) {
 	ctx, done, err := h.requestContext(ctx)
 	if err != nil {
@@ -104,25 +119,21 @@ func (h controlHandler) Status(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	defer release()
-	ratio, _ := s.usage.CacheHitRatio()
 	status := StatusResult{Instance: h.paths.Instance, Version: Version, PID: os.Getpid(), StartedAt: h.started,
 		UptimeSeconds: int64(time.Since(h.started).Seconds()), Draining: h.draining.Load(),
-		Config: ConfigStatus{s.version, s.loadedAt, h.paths.ConfigFile(), s.restartRequired, s.restartFields},
-		LLM: LLMStatus{s.cfg.LLM.Provider, h.secrets.scrub(s.cfg.LLM.Model), positive(s.cfg.LLM.ContextWindow, 131072),
-			s.usage.LastPromptTokens(), ratio},
+		Config:  ConfigStatus{s.version, s.loadedAt, h.paths.ConfigFile(), s.restartRequired, s.restartFields},
+		LLM:     h.llmStatus(s),
 		Matrix:  MatrixStatus{Enabled: h.matrix != nil, UserID: h.secrets.scrub(h.matrixIdentity.UserID), EncryptedRoomsBlocked: []string{}},
 		Runtime: RuntimeStatus{ActiveRuns: s.runtime.ActiveCount(), PendingApprovals: h.approvals.PendingCount()},
-		Storage: StorageStatus{DBBytes: fileSize(h.paths.DBFile()) + fileSize(h.paths.DBFile()+"-wal"),
-			StagedQuotaBytes: s.cfg.Storage.StagedMaxBytes, MemoryBytes: fileSize(h.paths.MemoryFile())},
-		Tools: ToolsStatus{Always: append([]string{}, s.cfg.Tools.Always...), OnDemand: append([]string{}, s.cfg.Tools.OnDemand...)},
-		MCP:   []MCPStatus{}, Cron: CronStatus{RunningRuns: h.scheduler.RunningCount()},
+		Tools:   ToolsStatus{Always: append([]string{}, s.cfg.Tools.Always...), OnDemand: append([]string{}, s.cfg.Tools.OnDemand...)},
+		MCP:     []MCPStatus{}, Cron: CronStatus{RunningRuns: h.scheduler.RunningCount()},
 	}
 	if recent := h.lastError.Load(); recent != nil {
 		copy := *recent
 		copy.Message = h.secrets.scrub(copy.Message)
 		status.RecentError, status.LastError = &copy, &copy
 	}
-	status.Storage.StagedFiles, status.Storage.StagedBytes, err = h.db.StagedUsage(ctx)
+	status.Storage, err = h.storageStatus(ctx, s)
 	if err != nil {
 		return nil, h.operationError("status", err)
 	}

@@ -63,8 +63,8 @@ type TurnContext struct {
 
 // TodoItem is a pure-data status entry rendered in the dynamic tail.
 type TodoItem struct {
-	Task   string
-	Status string
+	Task   string `json:"task"`
+	Status string `json:"status"`
 }
 
 // TailContext holds ephemeral trailing state appended only when non-empty.

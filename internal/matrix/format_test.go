@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maunium.net/go/mautrix"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -181,7 +182,7 @@ func TestProgressCardShortRunSkipsSend(t *testing.T) {
 			return "$card", nil
 		},
 	})
-	card.Record(ProgressEvent{Kind: ProgressPhase, Label: "Planning"})
+	card.Record(ProgressEvent{Kind: ProgressToolStart, ID: "short", Label: "grep"})
 	card.Finish(context.Background(), "Done")
 	time.Sleep(120 * time.Millisecond)
 	if sent != 0 {
@@ -216,14 +217,15 @@ func TestProgressCardDetailsEscapingCapAndTerminalLock(t *testing.T) {
 		},
 	})
 
-	card.Record(ProgressEvent{Kind: ProgressToolStart, Label: "bash", Detail: "api_key=SECRET123 rm -rf /"})
+	card.Record(ProgressEvent{Kind: ProgressToolStart, ID: "bash", Label: "bash", Detail: "api_key=SECRET123 rm -rf /"})
 	for i := 0; i < 14; i++ {
-		card.Record(ProgressEvent{Kind: ProgressToolEnd, Label: "step <script>", Detail: "token=abc123", Status: "ok"})
+		id := strconv.Itoa(i)
+		card.Record(ProgressEvent{Kind: ProgressToolStart, ID: id, Label: "step <script>"})
+		card.Record(ProgressEvent{Kind: ProgressToolEnd, ID: id, Detail: "token=abc123", Status: "error"})
 	}
 	card.Record(ProgressEvent{Kind: ProgressPlanUpdated, Label: "Running plan", Todos: []TodoItem{{Task: "<b>verify</b>", Status: "in_progress"}}})
 
 	time.Sleep(90 * time.Millisecond)
-	card.Record(ProgressEvent{Kind: ProgressDone, Label: "Completed"})
 	card.Finish(context.Background(), "Completed <ok>")
 
 	mu.Lock()
@@ -231,7 +233,7 @@ func TestProgressCardDetailsEscapingCapAndTerminalLock(t *testing.T) {
 	mu.Unlock()
 
 	// Late event after Finish must be ignored.
-	card.Record(ProgressEvent{Kind: ProgressPhase, Label: "LATE_OVERWRITE"})
+	card.Record(ProgressEvent{Kind: ProgressToolStart, ID: "late", Label: "LATE_OVERWRITE"})
 	time.Sleep(40 * time.Millisecond)
 
 	mu.Lock()
@@ -278,7 +280,7 @@ func TestProgressCardErrorResilienceAndModes(t *testing.T) {
 			return errors.New("rate limited")
 		},
 	})
-	failing.Record(ProgressEvent{Kind: ProgressPhase, Label: "Working"})
+	failing.Record(ProgressEvent{Kind: ProgressToolStart, ID: "fail", Label: "grep"})
 	time.Sleep(30 * time.Millisecond)
 	failing.Finish(context.Background(), "Done")
 
@@ -292,7 +294,7 @@ func TestProgressCardErrorResilienceAndModes(t *testing.T) {
 			return "$m1", nil
 		},
 	})
-	minCard.Record(ProgressEvent{Kind: ProgressPhase, Label: "Checking <files>"})
+	minCard.Record(ProgressEvent{Kind: ProgressPlanUpdated, Todos: []TodoItem{{Task: "Checking <files>", Status: "in_progress"}}})
 	time.Sleep(30 * time.Millisecond)
 	minCard.Finish(context.Background(), "Done")
 	if strings.Contains(gotMin.HTML, "<details>") || gotMin.Body != "Checking <files>" {
@@ -309,7 +311,7 @@ func TestProgressCardErrorResilienceAndModes(t *testing.T) {
 			return "$off", nil
 		},
 	})
-	offCard.Record(ProgressEvent{Kind: ProgressPhase, Label: "Ignored"})
+	offCard.Record(ProgressEvent{Kind: ProgressToolStart, ID: "off", Label: "grep"})
 	time.Sleep(20 * time.Millisecond)
 	offCard.Finish(context.Background(), "Done")
 	if offCalls != 0 {
@@ -324,6 +326,7 @@ func TestProgressFlushRateLimit(t *testing.T) {
 			return "", mautrix.RespError{ErrCode: "M_LIMIT_EXCEEDED", ExtraData: map[string]any{"retry_after_ms": float64(30000)}}
 		},
 	})
+	card.eligible = true
 	card.flush(t.Context(), false)
 	card.mu.Lock()
 	remaining := time.Until(card.nextAllowed)
@@ -341,5 +344,84 @@ func TestConvertLatexPreservesCode(t *testing.T) {
 	fence := "```text\n" + math + "\n```"
 	if got := ConvertLatex(math + " " + span + "\n" + fence + "\n" + math); got != "α "+span+"\n"+fence+"\nα" {
 		t.Fatalf("converted to %q", got)
+	}
+}
+
+func TestProgressCardPureChat(t *testing.T) {
+	sent := make(chan FormattedMessage, 1)
+	card := NewProgressCard(t.Context(), ProgressCardConfig{
+		CreateDelay: time.Millisecond,
+		SendFn: func(_ context.Context, _ string, msg FormattedMessage) (string, error) {
+			sent <- msg
+			return "$card", nil
+		},
+	})
+	card.Record(ProgressEvent{Kind: ProgressPhase, Label: "Thinking"})
+	card.Record(ProgressEvent{Kind: ProgressWaiting, Label: "Waiting"})
+	card.Record(ProgressEvent{Kind: ProgressPlanUpdated, Restored: true, Todos: []TodoItem{{Task: "Old work", Status: "pending"}}})
+	time.Sleep(10 * time.Millisecond)
+	card.Finish(t.Context(), "")
+	select {
+	case msg := <-sent:
+		t.Fatalf("unexpected progress card for chat: %+v", msg)
+	default:
+	}
+}
+
+func TestProgressCardToolUpdatesAndSummary(t *testing.T) {
+	card := NewProgressCard(t.Context(), ProgressCardConfig{
+		CreateDelay: time.Hour,
+		SendFn:      func(context.Context, string, FormattedMessage) (string, error) { return "$card", nil },
+	})
+	view := func(summary string, fragments ...string) {
+		t.Helper()
+		card.mu.Lock()
+		msg := card.renderLocked()
+		card.mu.Unlock()
+		if msg.Body != summary {
+			t.Fatalf("body=%q, want %q", msg.Body, summary)
+		}
+		for _, fragment := range fragments {
+			if !strings.Contains(msg.HTML, fragment) {
+				t.Fatalf("missing %q in %s", fragment, msg.HTML)
+			}
+		}
+	}
+	card.Record(ProgressEvent{Kind: ProgressToolStart, ID: "a", Label: "bash", Detail: "git"})
+	view("Running bash", "▶ <code>bash</code> · git")
+	card.Record(ProgressEvent{Kind: ProgressToolStart, ID: "b", Label: "grep", Detail: "TODO"})
+	view("Running 2 tools")
+	card.Record(ProgressEvent{Kind: ProgressPlanUpdated, Label: "Todos updated", Todos: []TodoItem{{Task: "Review changes", Status: "in_progress"}}})
+	view("Review changes")
+	card.Record(ProgressEvent{Kind: ProgressToolEnd, ID: "a", Label: "bash", Status: "done"})
+	view("Review changes", "✓ <code>bash</code> · git")
+	card.Record(ProgressEvent{Kind: ProgressPlanUpdated, Todos: []TodoItem{{Task: "Review changes", Status: "done"}}})
+	view("Running grep")
+	card.Record(ProgressEvent{Kind: ProgressToolEnd, ID: "b", Status: "error", Detail: "password=secret <error>"})
+	view("Working…", "✗ <code>grep</code> · TODO · password=[redacted] &lt;error&gt;")
+	card.mu.Lock()
+	msg := card.renderLocked()
+	card.mu.Unlock()
+	if strings.Count(msg.HTML, "<code>") != 2 {
+		t.Fatalf("tool was duplicated: %s", msg.HTML)
+	}
+	card.mu.Lock()
+	card.startedAt = time.Now().Add(-42 * time.Second)
+	card.mu.Unlock()
+	card.Finish(t.Context(), "")
+	view("Done · 2 steps · 42s", "✓ Review changes")
+}
+
+func TestFormatStatus(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	msg := formatStatus("Working", SyncStatus{Connected: true, LastSyncAt: at}, StatusMetrics{
+		Available: true, StorageAvailable: true, LastPromptTokens: 123, CacheHitRatio: 0.75,
+		ActiveRuns: 1, DiskBytes: 8192, StagedBytes: 4096, RecentErrorAt: at,
+	})
+	for _, part := range []string{"cache_hit_ratio 0.75", "last_prompt_tokens 123", "Sync · Connected",
+		"Disk 8.0 KiB · staged 4.0 KiB", "Recent error · daemon operation failed at 2026-01-02T03:04:05Z"} {
+		if !strings.Contains(msg.Body, part) || !strings.Contains(msg.HTML, part) {
+			t.Fatalf("missing %q: %+v", part, msg)
+		}
 	}
 }

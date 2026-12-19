@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"ageage/internal/docs"
 	"context"
 	"errors"
 	"os"
@@ -112,5 +113,54 @@ func TestRetryIdempotence(t *testing.T) {
 	engine.IsIdempotent = func(string) bool { return true }
 	if output, err := engine.RunFile(t.Context(), path, "", Limits{}); err != nil || output != "ok" || calls != 2 {
 		t.Fatalf("output=%q calls=%d err=%v", output, calls, err)
+	}
+}
+
+func TestDocumentedWorkflowExample(t *testing.T) {
+	document, _ := docs.Read("workflow.md")
+	_, code, found := strings.Cut(document, "```python\n")
+	if !found {
+		t.Fatal("workflow example is missing")
+	}
+	code, _, _ = strings.Cut(code, "```")
+	engine := &Engine{
+		CallTool: func(_ context.Context, name string, args map[string]any) (any, error) {
+			if name != "web_fetch" || len(args) != 1 || args["url"] != "https://example.org" {
+				t.Fatalf("invalid documented call to %s: %v", name, args)
+			}
+			return "page content", nil
+		},
+		IsIdempotent: func(name string) bool { return name == "web_fetch" },
+		CallLLM: func(_ context.Context, prompt, tier string, jsonMode bool) (any, error) {
+			if !strings.HasSuffix(prompt, "page content") || !jsonMode {
+				t.Fatalf("invalid documented LLM call: %s", prompt)
+			}
+			return `{"takeaway":"example"}`, nil
+		},
+		NotifyContext: func(context.Context, string) error { return nil },
+	}
+	output, err := engine.RunSource(t.Context(), "example.star", []byte(code), "https://example.org", Limits{})
+	if err != nil || output != `[{"takeaway":"example"}]` {
+		t.Fatalf("output=%s err=%v", output, err)
+	}
+}
+
+func TestRetryForwardsNumericPositionals(t *testing.T) {
+	source := []byte(`
+def pair(a, b):
+    return [a, b]
+def run(input):
+    return retry(pair, 7, 9)
+`)
+	out, err := (&Engine{}).RunSource(t.Context(), "numeric.star", source, "", Limits{})
+	if err != nil || out != "[7,9]" {
+		t.Fatalf("output=%q error=%v", out, err)
+	}
+}
+
+func TestCheckRequiresTopLevelRun(t *testing.T) {
+	findings := CheckSource("missing.star", []byte("def helper(input):\n    return input\n"), nil)
+	if len(findings) != 1 || !strings.Contains(findings[0].Message, "top-level def run") {
+		t.Fatalf("findings=%+v", findings)
 	}
 }

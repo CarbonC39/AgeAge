@@ -28,9 +28,10 @@ type Engine struct {
 const defaultTimeout = 2 * time.Minute
 
 type Limits struct {
-	MaxSteps uint64
-	MaxCalls int64
-	Timeout  time.Duration
+	MaxTokens int
+	MaxSteps  uint64
+	MaxCalls  int64
+	Timeout   time.Duration
 }
 
 type execution struct {
@@ -68,6 +69,9 @@ func (e *Engine) run(ctx context.Context, path string, source any, input string,
 	}
 	ctx, cancel := context.WithTimeout(ctx, limits.Timeout)
 	defer cancel()
+	if limits.MaxTokens > 0 {
+		ctx = context.WithValue(ctx, modelBudgetKey{}, &modelBudget{remaining: limits.MaxTokens})
+	}
 	exec := &execution{engine: e, limits: limits}
 	thread, stop := exec.thread(threadState{ctx: ctx})
 	defer stop()
@@ -271,6 +275,13 @@ func attempt(t *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwarg
 		return nil, err
 	}
 	value, err := starlark.Call(t, fn, args[1:], kwargs)
+	state := stateFor(t)
+	if ctxErr := state.ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if state.stepLimited {
+		return nil, err
+	}
 	var message starlark.Value = starlark.None
 	if err != nil {
 		value = starlark.None
@@ -290,31 +301,15 @@ func retry(t *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs 
 	}
 	// Named controls leave positional arguments available to the called function.
 	var options, forwarded []starlark.Tuple
-	var namedTimes, namedBackoff bool
 	for _, kw := range kwargs {
 		switch string(kw[0].(starlark.String)) {
 		case "times", "backoff", "allow_non_idempotent":
-			name := string(kw[0].(starlark.String))
-			namedTimes = namedTimes || name == "times"
-			namedBackoff = namedBackoff || name == "backoff"
 			options = append(options, kw)
 		default:
 			forwarded = append(forwarded, kw)
 		}
 	}
 	arguments := args[1:]
-	if !namedTimes && len(arguments) != 0 {
-		if _, ok := arguments[0].(starlark.Int); ok {
-			options = append(options, starlark.Tuple{starlark.String("times"), arguments[0]})
-			arguments = arguments[1:]
-			if !namedBackoff && len(arguments) != 0 {
-				if _, ok := starlark.AsFloat(arguments[0]); ok {
-					options = append(options, starlark.Tuple{starlark.String("backoff"), arguments[0]})
-					arguments = arguments[1:]
-				}
-			}
-		}
-	}
 	times, backoff, allow := 3, 2.0, false
 	if err := starlark.UnpackArgs("retry", nil, options, "times?", &times, "backoff?", &backoffNumber{&backoff}, "allow_non_idempotent?", &allow); err != nil {
 		return nil, err

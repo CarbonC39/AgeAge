@@ -53,6 +53,16 @@ func check(path string, source any, knownTools map[string]bool) []CheckError {
 	if file == nil {
 		return findings
 	}
+	hasRun := false
+	for _, stmt := range file.Stmts {
+		if def, ok := stmt.(*syntax.DefStmt); ok && def.Name.Name == "run" {
+			hasRun = true
+			break
+		}
+	}
+	if !hasRun {
+		findings = append(findings, CheckError{path, 1, 1, "expected a top-level def run entry point"})
+	}
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch expr := node.(type) {
 		case *syntax.LoadStmt:

@@ -6,14 +6,36 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // PathField declares a top-level local filesystem argument for a tool.
 type PathField struct {
 	Name            string
+	Default         string
 	ReadOnly        bool
 	AllowAttachment bool
+}
+
+// BuiltinPathFields returns the local filesystem arguments of built-in tools.
+func BuiltinPathFields() map[string][]PathField {
+	fields := make(map[string][]PathField, len(builtinPathFields))
+	for name, paths := range builtinPathFields {
+		fields[name] = slices.Clone(paths)
+	}
+	return fields
+}
+
+var builtinPathFields = map[string][]PathField{
+	"file_read":   {{Name: "path", ReadOnly: true, AllowAttachment: true}},
+	"file_write":  {{Name: "path"}},
+	"file_edit":   {{Name: "path"}},
+	"file_delete": {{Name: "path"}},
+	"send_file":   {{Name: "path", ReadOnly: true, AllowAttachment: true}},
+	"grep":        {{Name: "path", ReadOnly: true, Default: "."}},
+	"glob":        {{Name: "path", ReadOnly: true, Default: "."}},
+	"bash":        {{Name: "cwd", ReadOnly: true, Default: "."}},
 }
 
 type checkedPath struct {
@@ -24,18 +46,21 @@ type checkedPath struct {
 var attachmentRef = regexp.MustCompile(`^attachment:att-[A-Za-z0-9_-]+$`)
 
 func (cfg Config) localPaths(tool string, args map[string]any) ([]checkedPath, error) {
+	if strings.HasPrefix(tool, "mcp__") || strings.HasPrefix(tool, "web_") || strings.HasPrefix(tool, "browser_") {
+		return nil, nil
+	}
 	fields, configured := cfg.PathFields[tool]
 	if !configured {
-		fields = []PathField{
-			{Name: "path", ReadOnly: tool == "send_file", AllowAttachment: tool == "send_file" || tool == "file_read"},
-			{Name: "cwd", ReadOnly: true},
-		}
+		fields = builtinPathFields[tool]
 	}
 	var paths []checkedPath
 	for _, field := range fields {
 		value, exists := args[field.Name]
 		if !exists {
-			continue
+			if field.Default == "" {
+				continue
+			}
+			value = field.Default
 		}
 		name, ok := value.(string)
 		if !ok || name == "" || strings.ContainsRune(name, 0) {
@@ -65,11 +90,17 @@ func (cfg Config) localPaths(tool string, args map[string]any) ([]checkedPath, e
 	return paths, nil
 }
 
+var protectedNames = [...]string{
+	".git", "master.key", "credentials.toml", "ageage.db", "ageage.db-wal", "ageage.db-shm",
+	"ageage.db-journal", "instance.lock", "daemon.sock",
+}
+
 func (cfg Config) protected(path string) bool {
 	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
-		switch part {
-		case ".git", "master.key", "credentials.toml", "ageage.db", "ageage.db-wal", "ageage.db-shm", "daemon.sock":
-			return true
+		for _, name := range protectedNames {
+			if strings.EqualFold(part, name) {
+				return true
+			}
 		}
 	}
 	if cfg.ConfigDir != "" && (within(cfg.ConfigDir, path) || within(path, cfg.ConfigDir)) {

@@ -35,10 +35,11 @@ func (r ApprovalRequest) grantKey() grantKey {
 }
 
 type pendingApproval struct {
-	request ApprovalRequest
-	eventID string
-	done    chan struct{}
-	answer  string
+	request  ApprovalRequest
+	eventID  string
+	done     chan struct{}
+	answer   string
+	resolver string
 }
 
 type ApprovalManager struct {
@@ -72,7 +73,7 @@ func (m *ApprovalManager) SetApproverUsers(approverUsers []string) {
 		}
 	}
 	for id, pending := range m.pending {
-		if !m.users[pending.request.ApproverID] {
+		if len(m.users) == 0 || (pending.resolver != "" && !m.users[pending.resolver]) {
 			m.revoke(id)
 		}
 	}
@@ -82,9 +83,16 @@ func (m *ApprovalManager) SetApproverUsers(approverUsers []string) {
 // Register binds the approval request and assigns a card ID. BindEvent publishes
 // the Matrix event ID after the card is sent.
 func (m *ApprovalManager) Register(req ApprovalRequest) (ApprovalRequest, error) {
+	return m.register(req, nil)
+}
+
+func (m *ApprovalManager) register(req ApprovalRequest, isCurrent func() bool) (ApprovalRequest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.users[req.ApproverID] {
+	if isCurrent != nil && !isCurrent() {
+		return ApprovalRequest{}, failure(ApprovalDenied, "Policy changed before approval.")
+	}
+	if len(m.users) == 0 || (req.ApproverID != "" && !m.users[req.ApproverID]) {
 		return ApprovalRequest{}, failure(ApprovalDenied, "The designated approver is unauthorized.")
 	}
 	if req.RoomID == "" || req.SessionID == "" || req.RunID == "" || req.PolicyVersion == "" ||
@@ -124,7 +132,6 @@ func (m *ApprovalManager) Resolve(reply ApprovalReply) error {
 	}
 	matches := func(p *pendingApproval) bool {
 		return p != nil && p.answer == "" &&
-			p.request.ApproverID == reply.SenderID &&
 			p.request.RoomID == reply.RoomID && p.request.ThreadID == reply.ThreadID &&
 			p.request.SessionID == reply.SessionID
 	}
@@ -157,6 +164,7 @@ func (m *ApprovalManager) Resolve(reply ApprovalReply) error {
 		return failure(ApprovalDenied, "This request allows only a one-time approval.")
 	}
 	selected.answer = answer
+	selected.resolver = reply.SenderID
 	close(selected.done)
 	return nil
 }
@@ -181,6 +189,10 @@ func approvalAnswer(body string) (answer, shortID string) {
 }
 
 func (m *ApprovalManager) Await(ctx context.Context, req ApprovalRequest) error {
+	return m.await(ctx, req, nil)
+}
+
+func (m *ApprovalManager) await(ctx context.Context, req ApprovalRequest, resolver *string) error {
 	m.mu.Lock()
 	p := m.pending[req.RequestID]
 	if p == nil || p.request != req {
@@ -203,12 +215,16 @@ func (m *ApprovalManager) Await(ctx context.Context, req ApprovalRequest) error 
 		}
 		return failure(ApprovalDenied, "Approval request was canceled.")
 	}
-	if m.pending[req.RequestID] != p || !m.users[req.ApproverID] {
+	if m.pending[req.RequestID] != p || (p.resolver != "" && !m.users[p.resolver]) {
 		return failure(ApprovalDenied, "Approval request was revoked or already consumed.")
 	}
 	m.revoke(req.RequestID)
+	if resolver != nil {
+		*resolver = p.resolver
+	}
 	switch p.answer {
 	case "a":
+		req.ApproverID = p.resolver
 		m.grants[req.grantKey()] = struct{}{}
 		return nil
 	case "y":
@@ -219,10 +235,34 @@ func (m *ApprovalManager) Await(ctx context.Context, req ApprovalRequest) error 
 }
 
 func (m *ApprovalManager) HasGrant(req ApprovalRequest) bool {
+	_, ok := m.matchingGrant(req)
+	return ok
+}
+
+func (m *ApprovalManager) matchingGrant(req ApprovalRequest) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.grants[req.grantKey()]
-	return ok && req.AllowAlways && m.users[req.ApproverID] && req.ActionKey != "" && req.CanonicalScope != ""
+	if !req.AllowAlways || req.ActionKey == "" || req.CanonicalScope == "" {
+		return "", false
+	}
+	if req.ApproverID != "" {
+		if m.users[req.ApproverID] {
+			if _, ok := m.grants[req.grantKey()]; ok {
+				return req.ApproverID, true
+			}
+		}
+		return "", false
+	}
+	for key := range m.grants {
+		if m.users[key.approver] &&
+			key.session == req.SessionID &&
+			key.version == req.PolicyVersion &&
+			key.action == req.ActionKey &&
+			key.scope == req.CanonicalScope {
+			return key.approver, true
+		}
+	}
+	return "", false
 }
 
 func (m *ApprovalManager) RevokeByID(requestID string) {
@@ -264,6 +304,24 @@ func (m *ApprovalManager) revoke(id string) {
 			close(p.done)
 		}
 	}
+}
+
+// IsApprover checks the current allowlist.
+func (m *ApprovalManager) IsApprover(user string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.users[user]
+}
+
+func (m *ApprovalManager) HasPending(room, thread, session string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.pending {
+		if p.answer == "" && p.request.RoomID == room && p.request.ThreadID == thread && p.request.SessionID == session {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *ApprovalManager) PendingCount() int { m.mu.Lock(); defer m.mu.Unlock(); return len(m.pending) }

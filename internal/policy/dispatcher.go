@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -19,23 +20,24 @@ import (
 )
 
 type Config struct {
-	PolicyVersion    string
-	IsCurrent        func() bool
-	RO, RW           []string
-	HomeDir, WorkDir string
-	ConfigDir        string
-	ProtectedPaths   []string
-	DenyNetwork      bool
-	Rules            []Rule
-	PathFields       map[string][]PathField
-	VirtualRead      func(workDir, path string) bool
-	ParseArgs        func(string) (json.RawMessage, error)
-	Approvals        *ApprovalManager
-	SendApproval     func(context.Context, ApprovalRequest) (eventID string, err error)
-	ApprovalTimeout  time.Duration
-	Credentials      []CredentialRule
-	LookupCredential func(context.Context, string) (string, error)
-	Scrub            ScrubFunc
+	PolicyVersion       string
+	IsCurrent           func() bool
+	RO, RW              []string
+	HomeDir, WorkDir    string
+	ConfigDir           string
+	ProtectedPaths      []string
+	DenyNetwork         bool
+	Rules               []Rule
+	PathFields          map[string][]PathField
+	VirtualRead         func(workDir, path string) bool
+	ParseArgs           func(string) (json.RawMessage, error)
+	Approvals           *ApprovalManager
+	SendApproval        func(context.Context, ApprovalRequest) (eventID string, err error)
+	ApprovalTimeout     time.Duration
+	AuthorizeCredential func(CredentialRule) bool
+	Credentials         []CredentialRule
+	LookupCredential    func(context.Context, string) (string, error)
+	Scrub               ScrubFunc
 }
 
 // DispatchRequest carries the trusted caller scope and untrusted tool arguments.
@@ -54,21 +56,30 @@ type ToolDispatcher struct {
 }
 
 func NewToolDispatcher(cfg Config, tools ...Tool) (*ToolDispatcher, error) {
-	d := &ToolDispatcher{tools: make(map[string]Tool, len(tools))}
+	d := &ToolDispatcher{}
+	if err := d.UpdatePolicy(cfg); err != nil {
+		return nil, err
+	}
+	return d.WithTools(tools...)
+}
+
+// WithTools binds a tool set to the current prepared policy snapshot.
+func (d *ToolDispatcher) WithTools(tools ...Tool) (*ToolDispatcher, error) {
+	d.mu.RLock()
+	cfg := d.config
+	d.mu.RUnlock()
+	bound := &ToolDispatcher{config: cfg, tools: make(map[string]Tool, len(tools))}
 	for _, tool := range tools {
 		if tool == nil || tool.Name() == "" {
 			return nil, errors.New("registered tools must have a name")
 		}
 		name := tool.Name()
-		if _, exists := d.tools[name]; exists {
+		if _, exists := bound.tools[name]; exists {
 			return nil, fmt.Errorf("duplicate tool %q", name)
 		}
-		d.tools[name] = tool
+		bound.tools[name] = tool
 	}
-	if err := d.UpdatePolicy(cfg); err != nil {
-		return nil, err
-	}
-	return d, nil
+	return bound, nil
 }
 
 // UpdatePolicy publishes a validated snapshot and revokes the previous version.
@@ -142,9 +153,26 @@ func prepareConfig(cfg *Config) error {
 			return fmt.Errorf("invalid risk in permission rule %d", i+1)
 		}
 		rule.Path = expandHome(rule.Path, cfg.HomeDir)
-		for _, pattern := range []string{rule.Tool, rule.Path, rule.Command} {
+		for _, pattern := range []string{rule.Tool, rule.Path} {
 			if !doublestar.ValidatePattern(pattern) {
 				return fmt.Errorf("invalid glob in permission rule %d", i+1)
+			}
+		}
+		if rule.Path != "" {
+			prefix, suffix := rule.Path, ""
+			if i := strings.IndexAny(prefix, `*?[{\`); i >= 0 {
+				split := strings.LastIndex(prefix[:i], "/") + 1
+				prefix, suffix = prefix[:split], prefix[split:]
+			}
+			if prefix != "" {
+				canonical, err := resolvePath(filepath.Clean(prefix))
+				if err != nil {
+					return fmt.Errorf("resolve permission rule %d: %w", i+1, err)
+				}
+				rule.Path = strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`, "{", `\{`).Replace(filepath.ToSlash(canonical))
+				if suffix != "" {
+					rule.Path = strings.TrimSuffix(rule.Path, "/") + "/" + suffix
+				}
 			}
 		}
 		if rule.ReadOnly != nil {
@@ -179,6 +207,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	if cfg.IsCurrent != nil && !cfg.IsCurrent() {
 		return ToolResult{}, failure(ApprovalDenied, "Policy changed before execution.")
 	}
+	if InScheduledRun(ctx) {
+		req.Cron, req.Unattended = true, true
+	}
 	tool, ok := d.tools[req.Tool]
 	if !ok {
 		return ToolResult{}, failure(NotFound, "Tool is unavailable.")
@@ -210,7 +241,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	// 3. Repair and canonicalize arguments before hashing them.
 	raw, err := cfg.ParseArgs(req.Args)
 	if err != nil {
-		return ToolResult{}, failure(InvalidArgs, "Tool arguments are invalid JSON.")
+		return ToolResult{}, failure(InvalidArgs, "Tool arguments are invalid JSON: "+err.Error())
 	}
 	args, err := decodeObject(raw)
 	if err != nil {
@@ -241,7 +272,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 		if info.ActionKey == "" {
 			return ToolResult{}, failure(Internal, "Tool classifier omitted its action key.")
 		}
-		info.ActionKey = req.Tool + "/" + info.ActionKey
+		if !strings.HasPrefix(info.ActionKey, req.Tool+"/") {
+			info.ActionKey = req.Tool + "/" + info.ActionKey
+		}
 		info.Meta.UntrustedMCP = info.Meta.UntrustedMCP || meta.UntrustedMCP
 	}
 	info.Meta.Name = req.Tool
@@ -279,7 +312,14 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	if !cfg.allowPaths(paths, info.Meta) {
 		return ToolResult{}, failure(PermissionDenied, "The operation requires a writable mount.")
 	}
-	hasCredentials := containsCredentialReference(args)
+	var references map[string]string
+	if containsCredentialReference(args) {
+		references, err = cfg.credentialReferences(info, args)
+		if err != nil {
+			return ToolResult{}, err
+		}
+	}
+	hasCredentials := len(references) > 0
 	info.Meta.SensitiveData = info.Meta.SensitiveData || hasCredentials
 
 	// 5. Evaluate the first matching permission rule.
@@ -289,6 +329,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 
 	// 6. Resolve an interactive approval if required.
+	approver := req.ApproverID
 	if action == Ask {
 		approval := ApprovalRequest{
 			RoomID: req.RoomID, ThreadID: req.ThreadID, SessionID: req.SessionID, RunID: req.RunID,
@@ -296,9 +337,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 			ActionKey: info.ActionKey, ActionLabel: info.ActionLabel, CanonicalScope: info.CanonicalScope,
 			ArgsHash: hash, Summary: info.Summary,
 			AllowAlways: !hasCredentials && !info.Meta.SensitiveData && !info.CrossDomain &&
-				!(req.Tool == "bash" && info.Meta.Risk == High),
+				info.Meta.Risk != High && !info.Meta.UntrustedMCP,
 		}
-		if err := d.approve(ctx, cfg, req, approval); err != nil {
+		if err := d.approve(ctx, cfg, req, approval, &approver); err != nil {
 			return ToolResult{}, err
 		}
 	}
@@ -308,7 +349,11 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 
 	// 7. Substitute credentials only into explicitly authorized fields.
 	if hasCredentials {
-		canonical, secretValues, err = cfg.injectCredentials(ctx, info, args)
+		references, err = cfg.credentialReferences(info, args)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		canonical, secretValues, err = cfg.injectCredentials(ctx, args, references)
 		if err != nil {
 			return ToolResult{}, err
 		}
@@ -318,8 +363,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	if err := d.checkCurrent(ctx, cfg, req.Tool, args, paths, info.Meta); err != nil {
 		return ToolResult{}, err
 	}
-	if action == Ask && !cfg.Approvals.isApprover(req.ApproverID) {
-		return ToolResult{}, failure(ApprovalDenied, "The designated approver is no longer authorized.")
+
+	if action == Ask && !cfg.Approvals.IsApprover(approver) {
+		return ToolResult{}, failure(ApprovalDenied, "The resolving approver is no longer authorized.")
 	}
 	timeout := info.Meta.Timeout
 	if timeout <= 0 {
@@ -327,7 +373,15 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	result, err = tool.Execute(ctx, canonical)
+	scope, _ := CallerScopeFromContext(ctx)
+	if req.SessionID != "" || req.RoomID != "" {
+		scope.RoomID, scope.ThreadID, scope.SessionID = req.RoomID, req.ThreadID, req.SessionID
+	}
+	if req.RunID != "" {
+		scope.RunID = req.RunID
+	}
+	scope.Unattended = scope.Unattended || req.Unattended || req.Cron
+	result, err = tool.Execute(WithCallerScope(ctx, scope), canonical)
 	if ctx.Err() != nil {
 		return ToolResult{}, contextFailure(ctx.Err())
 	}
@@ -346,13 +400,14 @@ func (cfg Config) allowPaths(paths []checkedPath, meta ToolMeta) bool {
 func (cfg Config) evaluate(info ActionInfo, paths []checkedPath, command string) Action {
 	meta := info.Meta
 	for _, rule := range cfg.Rules {
-		if !match(rule.Tool, meta.Name) || !match(rule.Command, command) ||
+		if !match(rule.Tool, meta.Name) || !commandMatches(rule, command) ||
 			(rule.Risk != "" && rule.Risk != string(meta.Risk)) ||
 			(rule.ReadOnly != nil && *rule.ReadOnly != meta.ReadOnly) {
 			continue
 		}
 		if rule.Path != "" {
-			if len(paths) == 0 || !allPathsMatch(rule.Path, paths) {
+			if len(paths) == 0 || (rule.Action == Allow && !allPathsMatch(rule.Path, paths)) ||
+				(rule.Action != Allow && !anyPathMatches(rule.Path, paths)) {
 				continue
 			}
 		}
@@ -361,11 +416,34 @@ func (cfg Config) evaluate(info ActionInfo, paths []checkedPath, command string)
 		}
 		return rule.Action
 	}
+	if meta.Name == "memory_write" || meta.Name == "context_update" {
+		return Allow
+	}
 	if (meta.ReadOnly || meta.Name == "ask_user") && !meta.Network && !meta.SensitiveData && !meta.UntrustedMCP &&
 		!info.CrossDomain && meta.Name != "bash" {
 		return Allow
 	}
 	return Ask
+}
+
+func commandMatches(rule Rule, command string) bool {
+	pattern := rule.Command
+	if pattern == "" {
+		return true
+	}
+	if command == "" {
+		return false
+	}
+	if !strings.ContainsAny(pattern, "*?") {
+		return pattern == command
+	}
+	if rule.Action == Allow && (strings.ContainsAny(command, ";|&`\n\r") || strings.Contains(command, "$(")) {
+		return false
+	}
+	expr := regexp.QuoteMeta(pattern)
+	expr = strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(expr)
+	matched, _ := regexp.MatchString("(?s)^"+expr+"$", command)
+	return matched
 }
 
 func match(pattern, value string) bool {
@@ -374,6 +452,10 @@ func match(pattern, value string) bool {
 	}
 	ok, _ := doublestar.Match(pattern, filepath.ToSlash(value))
 	return ok
+}
+
+func anyPathMatches(pattern string, paths []checkedPath) bool {
+	return slices.ContainsFunc(paths, func(path checkedPath) bool { return match(pattern, path.path) })
 }
 
 func allPathsMatch(pattern string, paths []checkedPath) bool {
@@ -385,7 +467,7 @@ func allPathsMatch(pattern string, paths []checkedPath) bool {
 	return true
 }
 
-func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch DispatchRequest, req ApprovalRequest) error {
+func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch DispatchRequest, req ApprovalRequest, approver *string) error {
 	if dispatch.Unattended || dispatch.Cron {
 		return failure(ApprovalDenied, "This operation requires approval and the run is unattended.")
 	}
@@ -394,15 +476,18 @@ func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch Disp
 		return failure(ApprovalDenied, "This operation requires an interactive approver.")
 	}
 	d.mu.RLock()
-	if d.config != cfg {
+	if d.config != cfg || (cfg.IsCurrent != nil && !cfg.IsCurrent()) {
 		d.mu.RUnlock()
 		return failure(ApprovalDenied, "Policy changed before approval.")
 	}
-	if manager.HasGrant(req) {
+	if grantor, ok := manager.matchingGrant(req); ok {
 		d.mu.RUnlock()
+		if approver != nil {
+			*approver = grantor
+		}
 		return nil
 	}
-	registered, err := manager.Register(req)
+	registered, err := manager.register(req, cfg.IsCurrent)
 	d.mu.RUnlock()
 	if err != nil {
 		return err
@@ -426,7 +511,7 @@ func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch Disp
 	if err := manager.BindEvent(registered, eventID); err != nil {
 		return err
 	}
-	return manager.Await(waitCtx, registered)
+	return manager.await(waitCtx, registered, approver)
 }
 
 func (d *ToolDispatcher) checkCurrent(ctx context.Context, cfg *Config, tool string, args map[string]any, original []checkedPath, meta ToolMeta) error {
@@ -451,10 +536,4 @@ func contextFailure(err error) *ErrorEnvelope {
 		return &ErrorEnvelope{Category: Timeout, Retryable: true, Message: "Tool execution timed out."}
 	}
 	return failure(Timeout, "Tool execution was canceled.")
-}
-
-func (m *ApprovalManager) isApprover(user string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.users[user]
 }

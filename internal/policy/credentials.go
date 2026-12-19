@@ -21,7 +21,7 @@ var credentialRef = regexp.MustCompile(`^\{\{cred:([A-Za-z0-9_.-]+)\}\}$`)
 func containsCredentialReference(value any) bool {
 	switch value := value.(type) {
 	case string:
-		return strings.Contains(value, "{{cred:")
+		return credentialRef.MatchString(value)
 	case map[string]any:
 		for key, item := range value {
 			if containsCredentialReference(key) || containsCredentialReference(item) {
@@ -38,37 +38,41 @@ func containsCredentialReference(value any) bool {
 	return false
 }
 
-func (cfg Config) injectCredentials(ctx context.Context, info ActionInfo, args map[string]any) (json.RawMessage, []string, error) {
+func (cfg Config) credentialReferences(info ActionInfo, args map[string]any) (map[string]string, error) {
 	blocked := failure(PermissionDenied, "Credential injection is blocked for this tool, field, or scope.")
 	if info.Meta.Name == "bash" || info.Meta.UntrustedMCP || cfg.LookupCredential == nil || info.CanonicalScope == "" {
-		return nil, nil, blocked
+		return nil, blocked
 	}
 	references := make(map[string]string)
 	for key, item := range args {
 		if containsCredentialReference(key) {
-			return nil, nil, blocked
+			return nil, blocked
 		}
 		if !containsCredentialReference(item) {
 			continue
 		}
 		text, ok := item.(string)
 		if !ok {
-			return nil, nil, blocked
+			return nil, blocked
 		}
 		match := credentialRef.FindStringSubmatch(text)
 		if len(match) == 0 {
-			return nil, nil, blocked
+			return nil, blocked
 		}
 		rule := CredentialRule{
 			Tool: info.Meta.Name, ActionKey: info.ActionKey, CanonicalScope: info.CanonicalScope,
 			Field: key, Name: match[1],
 		}
-		if !slices.Contains(cfg.Credentials, rule) {
-			return nil, nil, blocked
+		if !slices.Contains(cfg.Credentials, rule) && (cfg.AuthorizeCredential == nil || !cfg.AuthorizeCredential(rule)) {
+			return nil, blocked
 		}
 		references[key] = match[1]
 	}
 
+	return references, nil
+}
+
+func (cfg Config) injectCredentials(ctx context.Context, args map[string]any, references map[string]string) (json.RawMessage, []string, error) {
 	injected := maps.Clone(args)
 	resolved := make(map[string]string)
 	var secrets []string
@@ -116,9 +120,6 @@ func scrubResult(result ToolResult, err error, scrub ScrubFunc, secrets []string
 		part := &result.Parts[i]
 		part.URL = clean(part.URL)
 		part.MIMEType = clean(part.MIMEType)
-		if part.Data != nil {
-			part.Data = []byte(clean(string(part.Data)))
-		}
 	}
 	if err == nil {
 		return result, nil
@@ -137,7 +138,7 @@ func scrubResult(result ToolResult, err error, scrub ScrubFunc, secrets []string
 	}
 	switch envelope.Category {
 	case InvalidArgs, PermissionDenied, ApprovalDenied, ApprovalTimeout, SandboxError,
-		NotFound, Conflict, RateLimited, NetworkBlocked, Timeout, Internal:
+		NotFound, Conflict, RateLimited, NetworkBlocked, Timeout, Internal, "limit_exceeded", "upstream_error":
 	default:
 		envelope.Category = Internal
 	}

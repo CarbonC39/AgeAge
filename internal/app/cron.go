@@ -20,7 +20,12 @@ import (
 	"github.com/google/uuid"
 )
 
-func (a *application) executeJob(ctx context.Context, job store.Job) (string, error) {
+func (a *application) executeJob(ctx context.Context, job store.Job) (text string, err error) {
+	defer func() {
+		if err != nil {
+			err = a.cronFailure(err)
+		}
+	}()
 	s, release, err := a.lease()
 	if err != nil {
 		return "", err
@@ -30,7 +35,7 @@ func (a *application) executeJob(ctx context.Context, job store.Job) (string, er
 	defer cancel()
 	var target cron.TargetPayload
 	if err := json.Unmarshal([]byte(job.TargetPayload), &target); err != nil {
-		return "", errors.New("invalid stored cron target")
+		return "", &policy.ErrorEnvelope{Category: policy.InvalidArgs, Message: fmt.Sprintf("Invalid stored target for cron job %q: %v", job.ID, err)}
 	}
 	session, err := a.db.GetOrCreateActiveSession(ctx, job.RoomID, job.ThreadID)
 	if err != nil {
@@ -39,8 +44,8 @@ func (a *application) executeJob(ctx context.Context, job store.Job) (string, er
 	scope := &executionScope{matrix: a.matrix != nil && job.RoomID != cliRoom, dispatch: policy.DispatchRequest{
 		SessionID: session.ID, RoomID: job.RoomID, ThreadID: job.ThreadID, Cron: true, Unattended: true, RunID: uuid.NewString()}}
 	ctx = withRunScope(ctx, scope)
-	var text string
-	if job.TargetKind == "workflow" {
+	switch job.TargetKind {
+	case "workflow":
 		var args []byte
 		if target.Args != nil {
 			var encodeErr error
@@ -50,35 +55,52 @@ func (a *application) executeJob(ctx context.Context, job store.Job) (string, er
 			}
 		}
 		text, err = a.runWorkflow(ctx, s, target.Target, string(args))
-	} else {
+	case "task":
 		result, runErr := s.runtime.RunTurn(ctx, runtime.TurnRequest{SessionID: session.ID, Text: target.Target, Cron: true, Unattended: true})
 		text, err = result.Text, runErr
+	default:
+		return "", &policy.ErrorEnvelope{Category: policy.InvalidArgs, Message: fmt.Sprintf("Unknown target kind %q for cron job %q.", job.TargetKind, job.ID)}
 	}
 	text = a.secrets.scrub(text)
 	limit := positive(s.cfg.Cron.MaxOutput, 8192)
 	runes := []rune(text)
 	if len(runes) > limit {
-		text = string(runes[:limit])
+		marker := []rune("\n[Output truncated.]")
+		if limit < len(marker) {
+			marker = []rune("…")
+		}
+		text = string(runes[:limit-len(marker)]) + string(marker)
 	}
-	if err != nil {
-		return text, errors.New(a.secrets.scrub(err.Error()))
+	return text, err
+}
+
+func (a *application) cronFailure(err error) *policy.ErrorEnvelope {
+	failure := runtime.RunFailure(err)
+	var api *ctl.APIError
+	if errors.As(err, &api) {
+		failure = policy.ErrorEnvelope{Category: api.Code, Message: api.Message, Retryable: api.Retryable}
 	}
-	return text, nil
+	if failure.Category == policy.Internal {
+		a.report("cron", err)
+	}
+	failure.Message = a.secrets.scrub(failure.Message)
+	failure.Hint = a.secrets.scrub(failure.Hint)
+	return &failure
 }
 
 func (a *application) deliverJob(job store.Job, text string, err error) {
 	if a.matrix == nil || job.RoomID == cliRoom || a.ctx.Err() != nil {
 		return
 	}
-	errText := ""
+	var errText string
 	if err != nil {
-		errText = a.secrets.scrub(err.Error())
+		errText = a.secrets.scrub(cron.FailureText(runtime.RunFailure(err)))
 	}
 	msg := matrix.FormatCronDelivery(a.secrets.scrub(job.Name), text, errText)
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 	defer cancel()
-	if _, err := a.matrix.SendFormatted(ctx, job.RoomID, job.ThreadID, "", uuid.NewString(), msg); err != nil && ctx.Err() == nil {
-		a.report("cron delivery", err)
+	if _, err := a.matrix.SendFormatted(ctx, job.RoomID, job.ThreadID, "", uuid.NewString(), msg); err != nil && a.ctx.Err() == nil {
+		a.report("cron delivery", fmt.Errorf("deliver job %q: %w", job.ID, err))
 	}
 }
 
@@ -239,8 +261,9 @@ func (h controlHandler) RunCron(ctx context.Context, id string, req ctl.CronRunR
 		defer done()
 		run, err = execute(runCtx)
 		if run.Status == "failed" || run.Status == "interrupted" {
-			failure := apiError(500, "cron_run_"+run.Status, h.secrets.scrub(run.ErrorText), false)
-			failure.Details = map[string]any{"job_id": id, "run_id": fmt.Sprint(run.ID), "status": run.Status}
+			cause := runtime.RunFailure(err)
+			failure := apiError(500, "cron_run_"+run.Status, h.secrets.scrub(run.ErrorText), cause.Retryable)
+			failure.Details = map[string]any{"job_id": id, "run_id": fmt.Sprint(run.ID), "status": run.Status, "category": cause.Category}
 			return nil, failure
 		}
 		if err != nil {

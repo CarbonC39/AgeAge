@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -46,7 +48,13 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	cutoff := time.Now().Truncate(time.Minute)
 	for {
 		now := time.Now()
-		prepareErr, readErr := s.tick(ctx, now, cutoff, workers.Go)
+		prepareErr, readErr := s.tick(ctx, now, cutoff, func(run func() error) {
+			workers.Go(func() {
+				if err := run(); err != nil && ctx.Err() == nil {
+					slog.WarnContext(ctx, "Cron job failed", "error", FailureText(err))
+				}
+			})
+		})
 		if prepareErr != nil && ctx.Err() == nil {
 			slog.Warn("Could not prepare cron jobs", "error", prepareErr)
 		}
@@ -81,12 +89,22 @@ func (s *Scheduler) Run(ctx context.Context) error {
 // Tick checks due jobs at the supplied time and waits for dispatched work.
 func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
 	var workers sync.WaitGroup
-	defer workers.Wait()
-	prepareErr, readErr := s.tick(ctx, now, now.Truncate(time.Minute), workers.Go)
-	return errors.Join(prepareErr, readErr)
+	var mu sync.Mutex
+	var failures error
+	prepareErr, readErr := s.tick(ctx, now, now.Truncate(time.Minute), func(run func() error) {
+		workers.Go(func() {
+			if err := run(); err != nil {
+				mu.Lock()
+				failures = errors.Join(failures, err)
+				mu.Unlock()
+			}
+		})
+	})
+	workers.Wait()
+	return errors.Join(prepareErr, readErr, failures)
 }
 
-func (s *Scheduler) tick(ctx context.Context, now, cutoff time.Time, launch func(func())) (prepareErr, readErr error) {
+func (s *Scheduler) tick(ctx context.Context, now, cutoff time.Time, launch func(func() error)) (prepareErr, readErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	jobs, err := s.Store.DueJobs(ctx, now.UnixMilli())
@@ -107,9 +125,12 @@ func (s *Scheduler) tick(ctx context.Context, now, cutoff time.Time, launch func
 			continue
 		}
 		s.markRunning(job.ID)
-		launch(func() {
+		launch(func() error {
 			defer s.release(job.ID)
-			_, _ = s.execute(ctx, job, slot)
+			if _, err := s.execute(ctx, job, slot); err != nil {
+				return fmt.Errorf("execute job %q run %d: %w", job.ID, slot.ID, err)
+			}
+			return nil
 		})
 	}
 	return failures, nil
@@ -285,17 +306,17 @@ func (s *Scheduler) claimManualLocked(ctx context.Context, job store.Job) (store
 
 func (s *Scheduler) execute(ctx context.Context, job store.Job, run store.JobRun) (string, error) {
 	output, err := invoke(policy.WithScheduledRun(ctx), s.Executor, job)
-	status, message := "succeeded", ""
+	status := "succeeded"
 	if err != nil {
-		status, message = "failed", err.Error()
+		status = "failed"
 	}
 	if ctx.Err() != nil {
 		status = "interrupted"
 		if err == nil {
 			err = ctx.Err()
-			message = err.Error()
 		}
 	}
+	message := FailureText(err)
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	err = errors.Join(err, s.Store.FinishJobRun(finishCtx, run.ID, status, output, message))
@@ -305,14 +326,39 @@ func (s *Scheduler) execute(ctx context.Context, job store.Job, run store.JobRun
 	return output, err
 }
 
+// FailureText keeps structured diagnostics visible in job history and chat.
+func FailureText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var failure policy.ErrorEnvelope
+	var pointer *policy.ErrorEnvelope
+	switch {
+	case errors.As(err, &pointer) && pointer != nil:
+		failure = *pointer
+	case errors.As(err, &failure):
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		failure = policy.ErrorEnvelope{Category: policy.Timeout, Retryable: errors.Is(err, context.DeadlineExceeded)}
+	default:
+		return err.Error()
+	}
+	return fmt.Sprintf("%s (category=%s, retryable=%t)", err, failure.Category, failure.Retryable)
+}
+
 func invoke(ctx context.Context, execute Executor, job store.Job) (output string, err error) {
 	defer func() {
-		if recover() != nil {
-			err = errors.New("cron executor panicked")
+		if recovered := recover(); recovered != nil {
+			// Never include the panic value or target payload in history or chat.
+			_, file, line, _ := runtime.Caller(2)
+			err = &policy.ErrorEnvelope{
+				Category: policy.Internal,
+				Message:  fmt.Sprintf("Cron executor panicked for job %.128q (%T at %s:%d).", job.ID, recovered, filepath.Base(file), line),
+				Hint:     "Check the executor and any partial side effects before retrying.",
+			}
 		}
 	}()
 	if execute == nil {
-		return "", errors.New("cron executor is unavailable")
+		return "", &policy.ErrorEnvelope{Category: policy.Internal, Message: fmt.Sprintf("No cron executor is configured for job %.128q.", job.ID)}
 	}
 	return execute(ctx, job)
 }

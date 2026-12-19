@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -38,31 +39,37 @@ func (h controlHandler) operationError(component string, err error) error {
 	if errors.As(err, &api) {
 		return api
 	}
-	if errors.Is(err, runtime.ErrSessionBusy) {
-		return apiError(409, "conflict", err.Error(), true)
-	}
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 		return apiError(404, "not_found", "Record not found.", false)
 	}
-	var value policy.ErrorEnvelope
-	var pointer *policy.ErrorEnvelope
-	if errors.As(err, &pointer) {
-		value = *pointer
-	} else {
-		_ = errors.As(err, &value)
-	}
+	value := runtime.RunFailure(err)
+	status, code := http.StatusInternalServerError, value.Category
 	switch value.Category {
 	case policy.InvalidArgs:
-		return apiError(400, "invalid_argument", h.secrets.scrub(value.Message), false)
+		status, code = 400, "invalid_argument"
 	case policy.NotFound:
-		return apiError(404, "not_found", h.secrets.scrub(value.Message), false)
+		status = 404
 	case policy.Conflict:
-		return apiError(409, "conflict", h.secrets.scrub(value.Message), true)
-	case policy.PermissionDenied, policy.ApprovalDenied:
-		return apiError(403, "permission_denied", h.secrets.scrub(value.Message), false)
+		status = 409
+	case policy.PermissionDenied, policy.ApprovalDenied, policy.NetworkBlocked:
+		status, code = 403, "permission_denied"
+	case policy.RateLimited:
+		status = 429
+	case policy.Timeout, policy.ApprovalTimeout:
+		status = 504
+	case "upstream_error":
+		status = 502
+	case "limit_exceeded":
+		status = 422
 	}
-	h.report(component, err)
-	return apiError(500, "internal", "The "+component+" operation failed.", false)
+	if status >= 500 || status == 429 {
+		h.report(component, err)
+	}
+	message := h.secrets.scrub(value.Message)
+	if value.Category == policy.Internal {
+		message = "The " + component + " operation failed. " + message
+	}
+	return apiError(status, code, message, value.Retryable)
 }
 
 type RunResult struct {
@@ -77,6 +84,7 @@ type RunResult struct {
 	Notifications []string         `json:"notifications,omitempty"`
 	Usage         runUsage         `json:"usage"`
 	StopReason    string           `json:"stop_reason"`
+	Error         *ctl.APIError    `json:"error,omitempty"`
 }
 
 type runUsage struct {
@@ -166,6 +174,7 @@ func (h controlHandler) Run(ctx context.Context, req ctl.RunRequest) (any, error
 		result, err = s.runtime.RunTurn(ctx, runtime.TurnRequest{SessionID: session.ID, Text: req.Prompt,
 			Attachments: attachments, Unattended: true, RequesterID: "cli", Admin: true, MaxIterations: iterations})
 	}
+	var failure *ctl.APIError
 	status, reason := "succeeded", "end_turn"
 	if err != nil {
 		switch {
@@ -182,11 +191,13 @@ func (h controlHandler) Run(ctx context.Context, req ctl.RunRequest) (any, error
 		default:
 			return nil, h.operationError("run", err)
 		}
+		detail := runtime.RunFailure(err)
+		failure = &ctl.APIError{Code: reason, Message: h.secrets.scrub(detail.Message), Retryable: detail.Retryable}
 	}
 	text := h.secrets.scrub(result.Text)
 	return RunResult{RunID: result.TurnID, TurnID: result.TurnID, SessionID: session.ID, Status: status,
 		Reply: text, Text: text, Files: scope.files, OutboundFiles: scope.files, Notifications: scope.notifications,
-		Usage: usageFor(result.Iterations, result.Usage, started), StopReason: reason}, nil
+		Usage: usageFor(result.Iterations, result.Usage, started), StopReason: reason, Error: failure}, nil
 }
 
 func (h controlHandler) stageAttachments(ctx context.Context, s *snapshot, scope *executionScope, attachments []ctl.RunAttachment) ([]store.StagedFile, error) {
@@ -213,7 +224,11 @@ func (h controlHandler) stageAttachments(ctx context.Context, s *snapshot, scope
 		mime := attachment.MIME
 		if mime == "" {
 			var prefix [512]byte
-			n, _ := file.ReadAt(prefix[:], 0)
+			n, readErr := file.ReadAt(prefix[:], 0)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				file.Close()
+				return nil, h.operationError("attachment MIME detection", readErr)
+			}
 			mime = http.DetectContentType(prefix[:n])
 		}
 		staged, err := h.db.StagePinned(ctx, scope.dispatch.SessionID, "upload", filepath.Base(path), mime, file, limit)

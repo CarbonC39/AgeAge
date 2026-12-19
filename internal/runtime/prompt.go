@@ -57,6 +57,7 @@ type TurnContext struct {
 	ThreadRootSummary string
 	TriggerUser       string
 	RoomLog           []RoomContextEntry
+	MissingContext    []string
 }
 
 // TodoItem is a pure-data status entry rendered in the dynamic tail.
@@ -203,6 +204,9 @@ func BuildUserTurnEnvelope(userText string, tc TurnContext, maxRoomLogTokens int
 	var parts []string
 	if len(meta) > 0 {
 		parts = append(parts, "["+strings.Join(meta, " | ")+"]")
+	}
+	if len(tc.MissingContext) > 0 {
+		parts = append(parts, "[Context unavailable: "+escapeXML(strings.Join(tc.MissingContext, ", "))+"]")
 	}
 	if root := strings.TrimSpace(tc.ThreadRootSummary); root != "" {
 		parts = append(parts, "<thread_root>\n"+escapeXML(root)+"\n</thread_root>")

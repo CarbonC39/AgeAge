@@ -334,6 +334,9 @@ func (o *options) executeRun(cmd *cobra.Command, client *ctl.Client, request ctl
 	var runErr error
 	if result.Status == "failed" {
 		runErr = fmt.Errorf("run failed (%s)", result.StopReason)
+		if result.Error != nil {
+			runErr = fmt.Errorf("%w: %s (retryable=%t)", runErr, result.Error.Message, result.Error.Retryable)
+		}
 	}
 	if o.json {
 		return errors.Join(printJSON(cmd, result), runErr)

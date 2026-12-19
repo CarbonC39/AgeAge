@@ -635,13 +635,41 @@ func findSession(sessions []store.Session, arg string) (store.Session, bool) {
 	return selected, selected.ID != ""
 }
 
+// RequestError contains only diagnostics the callback has cleared for the room.
+type RequestError struct {
+	Category  string
+	Message   string
+	Retryable bool
+}
+
+func (e *RequestError) Error() string {
+	return fmt.Sprintf("%s (category=%s, retryable=%t)", e.Message, e.Category, e.Retryable)
+}
+
+func requestErrorText(err error) string {
+	var public *RequestError
+	switch {
+	case errors.As(err, &public):
+		return public.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		return "Matrix request timed out (retryable=true)."
+	case errors.Is(err, store.ErrNotFound):
+		return "The requested record was not found (retryable=false)."
+	case errors.Is(err, ErrDownloadTooLarge), errors.Is(err, store.ErrStagedTooLarge):
+		return "Attachment exceeds the download or staging limit (retryable=false)."
+	case errors.Is(err, store.ErrStagedQuota):
+		return "Attachment exceeds the available staging quota (retryable=false)."
+	}
+	return "The Matrix request failed (retryable=false). Check the daemon log for details."
+}
+
 func (e *Engine) commandReply(ctx context.Context, input TurnInput, reply FormattedMessage, err error) {
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
 		e.logger.Warn("Matrix request failed", "room_id", input.RoomID, "error", err)
-		reply = FormattedMessage{Body: "The request failed. Check the daemon log for details."}
+		reply = FormattedMessage{Body: requestErrorText(err)}
 	}
 	e.reply(ctx, input, "command", reply)
 }

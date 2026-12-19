@@ -289,14 +289,28 @@ func (cb matrixCallbacks) turn(ctx context.Context, input matrix.TurnInput, retr
 		if input.Skill != "" {
 			input.Text = strings.TrimSpace(input.Args + "\n" + input.Text)
 		}
+		sess, found, lookupErr := cb.db.FindSession(ctx, input.SessionID)
+		if lookupErr != nil {
+			cb.report("Matrix session lookup", lookupErr)
+			return matrix.TurnOutput{}, &matrix.RequestError{Category: policy.Internal, Message: "Could not verify the session history boundary."}
+		}
+		if !found || sess.RoomID != input.RoomID || sess.ThreadID != input.ThreadID {
+			return matrix.TurnOutput{}, cb.requestError(store.ErrNotFound)
+		}
 		if input.ThreadID != "" && cb.matrix != nil {
-			contextData.ThreadRootSummary, _ = cb.matrix.FetchThreadRoot(ctx, input.RoomID, input.ThreadID)
+			root, rootErr := cb.matrix.FetchThreadRoot(ctx, input.RoomID, input.ThreadID)
+			if rootErr != nil {
+				cb.log.Warn("Matrix thread root unavailable", "error", rootErr)
+				contextData.MissingContext = append(contextData.MissingContext, "thread root")
+			} else {
+				contextData.ThreadRootSummary = root
+			}
 		}
-		var clearedAfter int64
-		if sess, ok, sessErr := cb.db.FindSession(ctx, input.SessionID); sessErr == nil && ok {
-			clearedAfter = sess.ClearedAfterIngestSeq
-		}
-		if events, queryErr := cb.db.QueryRoomLog(ctx, input.RoomID, input.ThreadID, "", "", clearedAfter, 20); queryErr == nil {
+		events, queryErr := cb.db.QueryRoomLog(ctx, input.RoomID, input.ThreadID, "", "", sess.ClearedAfterIngestSeq, 20)
+		if queryErr != nil {
+			cb.log.Warn("Matrix room history unavailable", "error", queryErr)
+			contextData.MissingContext = append(contextData.MissingContext, "recent room messages")
+		} else {
 			contextData.RoomLog = roomContextEntries(events, input.IngestSeq)
 		}
 		out, runErr := s.runtime.RunTurn(ctx, runtime.TurnRequest{SessionID: input.SessionID, EventID: input.EventID,
@@ -306,9 +320,21 @@ func (cb matrixCallbacks) turn(ctx context.Context, input matrix.TurnInput, retr
 	}
 	if err != nil {
 		cb.report("matrix turn", err)
-		err = errors.New(cb.secrets.scrub(err.Error()))
+		err = cb.requestError(err)
 	}
 	return matrix.TurnOutput{Text: cb.secrets.scrub(text)}, err
+}
+
+func (cb matrixCallbacks) requestError(err error) error {
+	if err == nil {
+		return nil
+	}
+	detail := runtime.RunFailure(err)
+	var api *ctl.APIError
+	if errors.As(err, &api) {
+		detail.Category, detail.Message, detail.Retryable = api.Code, api.Message, api.Retryable
+	}
+	return &matrix.RequestError{Category: detail.Category, Message: cb.secrets.scrub(detail.Message), Retryable: detail.Retryable}
 }
 
 func progressCallbacks(send func(matrix.ProgressEvent), scrub func(string) string) runtime.ProgressCallbacks {
@@ -353,12 +379,13 @@ func (cb matrixCallbacks) SummarizeSession(ctx context.Context, id string) (stri
 	}
 	defer release()
 	text, err := s.runtime.SummarizeNow(ctx, id)
-	return cb.secrets.scrub(text), err
+	return cb.secrets.scrub(text), cb.requestError(err)
 }
 
 func (cb matrixCallbacks) UndoSession(ctx context.Context, id string) (int, error) {
 	cb.approvals.RevokeForSession(id)
-	return cb.active.Load().runtime.UndoLastTurn(ctx, id)
+	count, err := cb.active.Load().runtime.UndoLastTurn(ctx, id)
+	return count, cb.requestError(err)
 }
 
 func (cb matrixCallbacks) ListCredentials() []string {
@@ -455,7 +482,8 @@ func (a *application) executeWorkflow(ctx context.Context, s *snapshot, name str
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			terminal = "Workflow timed out."
 		default:
-			terminal = "Workflow failed."
+			failure := runtime.RunFailure(err)
+			terminal = fmt.Sprintf("Workflow failed. %s (category=%s, retryable=%t)", failure.Message, failure.Category, failure.Retryable)
 		}
 	}
 	final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

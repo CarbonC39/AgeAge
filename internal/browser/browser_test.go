@@ -119,3 +119,19 @@ func TestLiveChromeProfile(t *testing.T) {
 		t.Fatalf("profile still exists: %v", err)
 	}
 }
+
+func TestUseDiscardsExitedBrowser(t *testing.T) {
+	b := New(Config{BinaryPath: filepath.Join(t.TempDir(), "missing")})
+	defer b.Close()
+	_, cancel := context.WithCancel(t.Context())
+	profile := t.TempDir()
+	exited := make(chan struct{})
+	close(exited)
+	b.current = &instance{profile: profile, cancel: cancel, exited: exited}
+	if _, err := b.use(t.Context(), true, nil); err == nil || b.current != nil {
+		t.Fatalf("expected a fresh launch attempt, got %v", err)
+	}
+	if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("crashed browser profile retained: %v", err)
+	}
+}

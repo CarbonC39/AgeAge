@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"time"
 
+	"ageage/internal/netpolicy"
 	"ageage/internal/policy"
 	"ageage/internal/sandbox"
 	"github.com/go-rod/rod"
@@ -24,12 +24,15 @@ type Config struct {
 	BinaryPath  string
 	Timeout     time.Duration
 	IdleTTL     time.Duration
+	Network     *netpolicy.NetworkPolicy
 	ValidateURL func(context.Context, *url.URL) error
 }
 
 type Browser struct {
 	config  Config
 	gate    chan struct{}
+	life    context.Context
+	stop    context.CancelFunc
 	current *instance
 	idle    *time.Timer
 }
@@ -42,31 +45,47 @@ type instance struct {
 	page      *rod.Page
 	cancel    context.CancelFunc
 	proxy     *http.Server
-	transport *http.Transport
+	transport *netpolicy.Transport
 	exited    chan struct{}
 }
 
 func New(config Config) *Browser {
+	if config.Network == nil {
+		config.Network = netpolicy.NewNetworkPolicy(nil, nil)
+	}
 	if config.Timeout <= 0 {
 		config.Timeout = 30 * time.Second
 	}
 	if config.IdleTTL <= 0 {
 		config.IdleTTL = 5 * time.Minute
 	}
-	return &Browser{config: config, gate: make(chan struct{}, 1)}
+	life, stop := context.WithCancel(context.Background())
+	return &Browser{config: config, gate: make(chan struct{}, 1), life: life, stop: stop}
 }
 
 func (b *Browser) use(ctx context.Context, navigate bool, run func(*rod.Page) (policy.ToolResult, error)) (policy.ToolResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.config.Timeout)
 	defer cancel()
+	stop := context.AfterFunc(b.life, cancel)
+	defer stop()
 	select {
 	case b.gate <- struct{}{}:
 		defer func() { <-b.gate }()
 	case <-ctx.Done():
 		return policy.ToolResult{}, ctx.Err()
 	}
+	if err := b.life.Err(); err != nil {
+		return policy.ToolResult{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return policy.ToolResult{}, err
+	}
+	if b.current != nil {
+		select {
+		case <-b.current.exited:
+			_ = b.closeLocked()
+		default:
+		}
 	}
 	if b.current == nil {
 		if !navigate {
@@ -177,12 +196,7 @@ func (b *Browser) start(ctx context.Context) (current *instance, err error) {
 		return nil, err
 	}
 	active.page = page.Context(life)
-	active.transport = &http.Transport{
-		DialContext:         dialPublic,
-		MaxIdleConns:        20,
-		IdleConnTimeout:     30 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
+	active.transport = b.config.Network.NewTransport()
 	client := &http.Client{Transport: boundedTransport{active.transport}, Timeout: b.config.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -213,7 +227,14 @@ func (b *Browser) start(ctx context.Context) (current *instance, err error) {
 }
 
 func (b *Browser) Close() error {
-	b.gate <- struct{}{}
+	b.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	select {
+	case b.gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	defer func() { <-b.gate }()
 	return b.closeLocked()
 }
@@ -286,67 +307,10 @@ func (b *Browser) validate(ctx context.Context, target *url.URL) error {
 			return err
 		}
 	}
-	_, err := publicAddresses(ctx, target.Hostname())
-	return err
+	return b.config.Network.ValidateDestination(target)
 }
 
-var specialNetworks = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2002::/16"),
-}
-
-func publicAddresses(ctx context.Context, host string) ([]netip.Addr, error) {
-	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if len(addresses) == 0 {
-		return nil, errors.New("browser host has no IP address")
-	}
-	for _, address := range addresses {
-		address = address.Unmap()
-		if !address.IsGlobalUnicast() || address.IsPrivate() || address.Zone() != "" {
-			return nil, errors.New("browser host resolves to a non-public address")
-		}
-		for _, network := range specialNetworks {
-			if network.Contains(address) {
-				return nil, errors.New("browser host resolves to a special-use address")
-			}
-		}
-	}
-	return addresses, nil
-}
-
-func dialPublic(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	addresses, err := publicAddresses(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	var failures error
-	for _, address := range addresses {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(address.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		failures = errors.Join(failures, err)
-	}
-	return nil, failures
-}
-
-type boundedTransport struct{ transport *http.Transport }
+type boundedTransport struct{ transport http.RoundTripper }
 
 func (t boundedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	response, err := t.transport.RoundTrip(request)

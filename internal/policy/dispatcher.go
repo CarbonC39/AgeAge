@@ -15,12 +15,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
 
 type Config struct {
+	revoked             *atomic.Bool // shared by all tool sets bound to this prepared snapshot
 	PolicyVersion       string
 	IsCurrent           func() bool
 	RO, RW              []string
@@ -94,12 +96,18 @@ func (d *ToolDispatcher) UpdatePolicy(cfg Config) error {
 		if previous.PolicyVersion == cfg.PolicyVersion {
 			return errors.New("updated policy requires a new version")
 		}
+		previous.revoked.Store(true)
 		if previous.Approvals != nil {
 			previous.Approvals.RevokeForPolicyVersion(previous.PolicyVersion)
 		}
 	}
+	cfg.revoked = new(atomic.Bool)
 	d.config = &cfg
 	return nil
+}
+
+func (cfg *Config) current() bool {
+	return !cfg.revoked.Load() && (cfg.IsCurrent == nil || cfg.IsCurrent())
 }
 
 func prepareConfig(cfg *Config) error {
@@ -219,7 +227,7 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 		stage = previous
 	}()
 
-	if cfg.IsCurrent != nil && !cfg.IsCurrent() {
+	if !cfg.current() {
 		return ToolResult{}, failure(ApprovalDenied, "Policy changed before execution.")
 	}
 	if InScheduledRun(ctx) {
@@ -500,20 +508,18 @@ func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch Disp
 	if manager == nil || cfg.SendApproval == nil {
 		return failure(ApprovalDenied, "This operation requires an interactive approver.")
 	}
-	d.mu.RLock()
-	if d.config != cfg || (cfg.IsCurrent != nil && !cfg.IsCurrent()) {
-		d.mu.RUnlock()
+	if !cfg.current() {
 		return failure(ApprovalDenied, "Policy changed before approval.")
 	}
 	if grantor, ok := manager.matchingGrant(req); ok {
-		d.mu.RUnlock()
 		if approver != nil {
 			*approver = grantor
 		}
 		return nil
 	}
-	registered, err := manager.register(req, cfg.IsCurrent)
-	d.mu.RUnlock()
+	// Check revocation under the manager lock, so registration cannot race
+	// past RevokeForPolicyVersion. No dispatcher lock spans a callback.
+	registered, err := manager.register(req, cfg.current)
 	if err != nil {
 		return err
 	}
@@ -530,8 +536,11 @@ func (d *ToolDispatcher) approve(ctx context.Context, cfg *Config, dispatch Disp
 	if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
 		return failure(ApprovalTimeout, "Approval request timed out.")
 	}
-	if err != nil || waitCtx.Err() != nil {
-		return failure(ApprovalDenied, "Could not deliver the approval card.")
+	if waitCtx.Err() != nil {
+		return contextFailure(waitCtx.Err())
+	}
+	if err != nil {
+		return &ErrorEnvelope{Category: ApprovalDenied, Message: fmt.Sprintf("Approval card delivery failed (%T).", err), Hint: "Check the Matrix connection and room permissions before requesting approval again."}
 	}
 	if err := manager.BindEvent(registered, eventID); err != nil {
 		return err
@@ -547,10 +556,7 @@ func (d *ToolDispatcher) checkCurrent(ctx context.Context, cfg *Config, tool str
 	if err != nil || !slices.Equal(paths, original) || !cfg.allowPaths(paths, meta) {
 		return failure(PermissionDenied, "The filesystem boundary changed before execution.")
 	}
-	d.mu.RLock()
-	current := d.config == cfg
-	d.mu.RUnlock()
-	if !current || (cfg.IsCurrent != nil && !cfg.IsCurrent()) {
+	if !cfg.current() {
 		return failure(ApprovalDenied, "Policy changed before execution.")
 	}
 	return nil

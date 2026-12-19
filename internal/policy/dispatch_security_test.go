@@ -51,3 +51,19 @@ func TestDispatchPanicDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateRevokesBoundToolSet(t *testing.T) {
+	cfg := testConfig(t)
+	parent := dispatcher(t, cfg)
+	bound, err := parent.WithTools(testTool{name: "read", meta: ToolMeta{ReadOnly: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PolicyVersion = "v2"
+	cfg.Rules = []Rule{{Tool: "read", Action: Deny}}
+	if err := parent.UpdatePolicy(cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bound.Dispatch(t.Context(), dispatchRequest("read", "{}"))
+	envelope(t, err, ApprovalDenied)
+}

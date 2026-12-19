@@ -260,7 +260,7 @@ ro = ["$DATA/notes/ref"]
 		}
 	}
 	must(t, os.Chmod(p.RuntimeDir, 0700))
-	cfg.Sandbox = SandboxConfig{Backend: "none", Network: "deny"}
+	cfg.Sandbox = SandboxConfig{Backend: "none", Network: "allow"}
 	cfg.Tools = ToolsConfig{}
 	cfg.LLM.APIKey = ""
 	issues = Check(p, cfg, &ExtSnapshot{}, func(*Config) error {
@@ -269,5 +269,39 @@ ro = ["$DATA/notes/ref"]
 	})
 	if len(issues) != 0 {
 		t.Fatalf("disabled modules generated issues: %+v", issues)
+	}
+}
+
+func TestMemoryCannotBeMounted(t *testing.T) {
+	p := testPaths(t)
+	for _, path := range []string{p.MemoryFile(), p.DataDir} {
+		if err := validateMount(path, p); err == nil {
+			t.Errorf("accepted memory mount %s", path)
+		}
+	}
+}
+
+func TestNoSandboxCannotDenyNetwork(t *testing.T) {
+	cfg := &Config{Sandbox: SandboxConfig{Backend: "none", Network: "deny"}}
+	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "requires bwrap") {
+		t.Fatalf("validation error = %v", err)
+	}
+}
+
+func TestCheckRejectsPrivateDirSymlinkAndGroupRead(t *testing.T) {
+	p := testPaths(t)
+	must(t, os.Chmod(p.ConfigDir, 0740))
+	moved := p.DataDir + "-real"
+	must(t, os.Rename(p.DataDir, moved))
+	must(t, os.Symlink(moved, p.DataDir))
+	issues := Check(p, &Config{}, &ExtSnapshot{}, nil)
+	for _, field := range []string{"config_dir", "data_dir"} {
+		found := false
+		for _, issue := range issues {
+			found = found || issue.Field == field
+		}
+		if !found {
+			t.Errorf("missing finding for %s: %+v", field, issues)
+		}
 	}
 }

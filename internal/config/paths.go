@@ -93,8 +93,8 @@ func privateRuntimeDirectory(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return fmt.Errorf("runtime directory %q must be a directory with permissions 0700", dir)
+	if !info.IsDir() || info.Mode().Perm() != 0700 || !privateDirOwned(info) {
+		return fmt.Errorf("runtime directory %q must be owned by the daemon user and be a directory with permissions 0700", dir)
 	}
 	return nil
 }

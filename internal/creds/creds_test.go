@@ -2,6 +2,7 @@ package creds
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -203,5 +204,29 @@ func TestVaultConcurrentWrites(t *testing.T) {
 	must(t, err)
 	if len(reopened.List()) != 12 {
 		t.Fatalf("concurrent updates were lost: %v", reopened.List())
+	}
+}
+
+func TestVaultRejectsUnknownEncryptedFields(t *testing.T) {
+	key, path := vaultPaths(t)
+	vault, err := Open(key, path)
+	must(t, err)
+	plain := []byte("[sample]\nvalue = 'sample-secret'\nunknown = true\n")
+	sealed := vault.aead.Seal(nil, nil, plain, []byte(vaultAAD))
+	clear(plain)
+	raw := fmt.Sprintf("version = 2\nciphertext = %q\n", base64.StdEncoding.EncodeToString(sealed))
+	must(t, os.WriteFile(path, []byte(raw), 0600))
+	if _, err := Open(key, path); err == nil || !strings.Contains(err.Error(), "invalid encrypted credential data") {
+		t.Fatalf("unexpected vault error: %v", err)
+	}
+}
+
+func TestPrivateFileRejectsSymlink(t *testing.T) {
+	path, alias := vaultPaths(t)
+	must(t, os.WriteFile(path, []byte("test"), 0600))
+	must(t, os.Symlink(path, alias))
+	if f, err := openPrivate(alias); err == nil {
+		f.Close()
+		t.Fatal("opened a symlink as a private file")
 	}
 }

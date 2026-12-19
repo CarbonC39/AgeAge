@@ -210,6 +210,9 @@ func Load(paths InstancePaths) (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if c.Sandbox.Backend == "none" && c.Sandbox.Network == "deny" {
+		return errors.New("sandbox network isolation requires bwrap")
+	}
 	for _, field := range []struct {
 		key, value string
 		values     []string
@@ -324,7 +327,7 @@ func validateMount(path string, paths InstancePaths) error {
 		return err
 	}
 	protected := []string{paths.ConfigDir, paths.RuntimeDir, paths.DBFile(), paths.DBFile() + "-wal",
-		paths.DBFile() + "-shm", paths.DBFile() + "-journal", paths.StagedDir(), paths.CredentialsFile(), paths.MasterKeyFile()}
+		paths.DBFile() + "-shm", paths.DBFile() + "-journal", paths.StagedDir(), paths.MemoryFile(), paths.CredentialsFile(), paths.MasterKeyFile()}
 	for _, private := range protected {
 		realPrivate, err := canonicalPath(private)
 		if err != nil {

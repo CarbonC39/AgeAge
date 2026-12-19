@@ -229,14 +229,13 @@ func Check(paths InstancePaths, cfg *Config, ext *ExtSnapshot, probeBwrap func(*
 	for _, dir := range []struct{ field, path string }{
 		{"config_dir", paths.ConfigDir}, {"data_dir", paths.DataDir}, {"runtime_dir", paths.RuntimeDir},
 	} {
-		info, err := os.Stat(dir.path)
+		info, err := os.Lstat(dir.path)
 		if err != nil {
 			add(dir.field, err)
 			continue
 		}
-		if !info.IsDir() || info.Mode().Perm()&0700 != 0700 || info.Mode().Perm()&0022 != 0 ||
-			(dir.field == "runtime_dir" && info.Mode().Perm() != 0700) {
-			add(dir.field, fmt.Errorf("directory %q has unsuitable permissions %04o", dir.path, info.Mode().Perm()))
+		if !info.IsDir() || info.Mode().Perm()&0700 != 0700 || info.Mode().Perm()&0077 != 0 || !privateDirOwned(info) {
+			add(dir.field, fmt.Errorf("directory %q has unsuitable owner or permissions %04o", dir.path, info.Mode().Perm()))
 		}
 	}
 	var checked []string

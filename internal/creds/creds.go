@@ -2,6 +2,7 @@
 package creds
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -99,7 +100,7 @@ func openPrivate(path string) (*os.File, error) {
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
 		return nil, fmt.Errorf("%q must be a regular file with permissions 0600", path)
 	}
-	f, err := os.Open(path)
+	f, err := openPrivateFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +108,7 @@ func openPrivate(path string) (*os.File, error) {
 	if err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
-	if !os.SameFile(info, actual) || actual.Mode().Perm() != 0600 {
+	if !os.SameFile(info, actual) || actual.Mode().Perm() != 0600 || !privateFileOwned(actual) {
 		return nil, errors.Join(fmt.Errorf("%q changed while opening", path), f.Close())
 	}
 	return f, nil
@@ -184,13 +185,13 @@ func (v *Vault) load() error {
 	defer clear(plain)
 	if disk.Version == 1 {
 		old := make(map[string]string)
-		if _, err := toml.Decode(string(plain), &old); err != nil {
+		if _, err := toml.NewDecoder(bytes.NewReader(plain)).Decode(&old); err != nil {
 			return errors.New("invalid encrypted credential data")
 		}
 		for name, value := range old {
 			v.values[name] = Entry{Value: value}
 		}
-	} else if _, err := toml.Decode(string(plain), &v.values); err != nil {
+	} else if meta, err := toml.NewDecoder(bytes.NewReader(plain)).Decode(&v.values); err != nil || len(meta.Undecoded()) != 0 {
 		return errors.New("invalid encrypted credential data")
 	}
 	for name, entry := range v.values {

@@ -33,7 +33,10 @@ type memoryReadArgs struct {
 }
 
 type memoryWriteArgs struct {
-	Target, Mode, Search, Content string
+	Target  string `json:"target"`
+	Mode    string `json:"mode"`
+	Search  string `json:"search,omitempty"`
+	Content string `json:"content"`
 }
 
 // NewMemoryTools shares a lock across the memory tools for one instance.
@@ -49,10 +52,10 @@ func NewMemoryTools(options MemoryOptions) []policy.Tool {
 	}
 	memory := &memoryState{options: options, mu: options.Mutex}
 	meta := policy.ToolMeta{Name: "memory_write", Risk: policy.Medium}
-	target := choice("memory", "context")
+	target := described("Persistent memory or current session context.", choice("memory", "context"))
 	write := classifiedTool[memoryWriteArgs]{
 		tool: tool[memoryWriteArgs]{meta, "Edit or replace persistent memory or session context.",
-			object(schema{"target": target, "mode": choice("append", "edit", "replace"), "search": nonempty(), "content": str()}, "target", "mode", "content"),
+			object(schema{"target": target, "mode": described("Append text, replace the target, or edit an exact match.", choice("append", "edit", "replace")), "search": described("Exact text to locate for an edit.", nonempty()), "content": described("Text to write.", str())}, "target", "mode", "content"),
 			memory.write},
 		classify: func(args memoryWriteArgs) (policy.ActionInfo, error) {
 			if args.Mode == "edit" && args.Search == "" {
@@ -212,7 +215,7 @@ func NewContextUpdate(memory policy.Tool) policy.Tool {
 	type args struct{ Mode, Content string }
 	meta := policy.ToolMeta{Name: "context_update", Risk: policy.Medium}
 	return tool[args]{meta, "Update the current session context.",
-		object(schema{"mode": choice("append", "replace"), "content": str()}, "content"),
+		object(schema{"mode": described("Append text, replace the target, or edit an exact match.", choice("append", "replace")), "content": described("Text to write.", str())}, "content"),
 		func(ctx context.Context, args args) (policy.ToolResult, error) {
 			if args.Mode == "" {
 				args.Mode = "replace"

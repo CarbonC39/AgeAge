@@ -18,7 +18,7 @@ type AvailablePacksFunc func(context.Context) []string
 func NewOpenPack(available AvailablePacksFunc, open OpenPackFunc) policy.Tool {
 	type args struct{ Name string }
 	return tool[args]{readMeta("open_pack"), "Open an available tool pack, skill, or workflow by name.",
-		object(schema{"name": nonempty()}, "name"),
+		object(schema{"name": described("Name of the pack, skill, or workflow.", nonempty())}, "name"),
 		func(ctx context.Context, args args) (policy.ToolResult, error) {
 			if open == nil || available == nil {
 				return policy.ToolResult{}, fail(policy.PermissionDenied, "Pack loading is unavailable.")

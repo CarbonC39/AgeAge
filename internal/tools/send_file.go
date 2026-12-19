@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
+	"path/filepath"
+	"strings"
 
 	"ageage/internal/policy"
 	"ageage/internal/store"
@@ -34,7 +37,7 @@ func NewSendFile(options SendFileOptions) policy.Tool {
 	meta := policy.ToolMeta{Name: "send_file", Risk: policy.High, SensitiveData: true}
 	return classifiedTool[sendFileArgs]{
 		tool: tool[sendFileArgs]{meta, "Send a local file or a staged attachment to the current destination.",
-			object(schema{"path": nonempty(), "caption": schema{"type": "string", "maxLength": 1000}}, "path"),
+			object(schema{"path": described("File or directory path, or a staged reference where supported.", nonempty()), "caption": described("Caption accompanying the file.", schema{"type": "string", "maxLength": 1000})}, "path"),
 			func(ctx context.Context, args sendFileArgs) (policy.ToolResult, error) {
 				if options.Send == nil {
 					return policy.ToolResult{}, fail(policy.PermissionDenied, "The current destination does not support file delivery.")
@@ -56,6 +59,7 @@ func NewSendFile(options SendFileOptions) policy.Tool {
 				if err != nil {
 					return policy.ToolResult{}, err
 				}
+				mediaType = deliveryMIME(input.name, input.mediaType, mediaType)
 				text, err := options.Send(ctx, SendFileRequest{
 					Path: input.path, Filename: input.name, Size: size, MIMEType: mediaType, Caption: args.Caption,
 					Reader: io.NewSectionReader(input.file, 0, size),
@@ -67,5 +71,45 @@ func NewSendFile(options SendFileOptions) policy.Tool {
 			info.CrossDomain = options.CrossDomain
 			return info, err
 		},
+	}
+}
+
+// deliveryMIME keeps specific sniffed types and resolves generic containers
+// and text using staged metadata or a known filename extension.
+func deliveryMIME(name, staged, detected string) string {
+	if !genericDeliveryMIME(detected) {
+		return detected
+	}
+	mediaType, _, _ := mime.ParseMediaType(staged)
+	if !genericDeliveryMIME(mediaType) {
+		return mediaType
+	}
+	extension := strings.ToLower(filepath.Ext(name))
+	switch extension {
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case ".csv":
+		return "text/csv"
+	case ".json":
+		return "application/json"
+	case ".md":
+		return "text/markdown"
+	case ".svg":
+		return "image/svg+xml"
+	}
+	if mediaType, _, _ := mime.ParseMediaType(mime.TypeByExtension(extension)); mediaType != "" {
+		return mediaType
+	}
+	return detected
+}
+
+func genericDeliveryMIME(mediaType string) bool {
+	switch mediaType {
+	case "", "application/zip", "application/octet-stream", "text/plain":
+		return true
+	default:
+		return false
 	}
 }

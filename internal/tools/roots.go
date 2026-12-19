@@ -204,8 +204,8 @@ func (r *RootSet) checkPath(path string, grant *rootGrant, write bool) error {
 		}
 	}
 	if r.configDir != "" && within(r.configDir, path) &&
-		(!grant.file || !grant.write || path != filepath.Join(r.configDir, "config.toml")) {
-		return fail(policy.PermissionDenied, "The config file requires an explicit writable file grant.")
+		(!grant.file || path != filepath.Join(r.configDir, "config.toml")) {
+		return fail(policy.PermissionDenied, "The config file requires an explicit file grant.")
 	}
 	return nil
 }
@@ -301,10 +301,6 @@ func (r *RootSet) Open(path string) (*os.File, os.FileInfo, error) {
 }
 
 func (p rootedPath) write(data string, before os.FileInfo) (time.Time, error) {
-	mode := os.FileMode(0644)
-	if before != nil {
-		mode = before.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
-	}
 	temp := ".ageage-write-" + rand.Text()
 	f, err := p.root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -312,8 +308,8 @@ func (p rootedPath) write(data string, before os.FileInfo) (time.Time, error) {
 	}
 	defer p.root.Remove(temp)
 	_, err = io.WriteString(f, data)
-	if err == nil {
-		err = f.Chmod(mode)
+	if err == nil && before != nil {
+		err = f.Chmod(before.Mode().Perm())
 	}
 	if err == nil {
 		err = f.Sync()
@@ -354,6 +350,12 @@ func (t *MtimeTracker) RecordRead(sessionID, path string, modTime time.Time) {
 		t.reads = make(map[mtimeKey]time.Time)
 	}
 	t.reads[mtimeKey{sessionID, path}] = modTime
+}
+
+func (t *MtimeTracker) Forget(sessionID, path string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.reads, mtimeKey{sessionID, path})
 }
 
 func (t *MtimeTracker) CheckUnchanged(sessionID, path string, currentModTime time.Time) error {

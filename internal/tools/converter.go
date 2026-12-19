@@ -140,9 +140,11 @@ func (c *Converter) convert(ctx context.Context, input openedInput, extension st
 	}
 	cfg := c.options.Sandbox
 	cfg.RO, cfg.RW = nil, nil
-	cmd, err := sandbox.BuildCommand(ctx, cfg, sandbox.RunSpec{
-		Args: args, WorkDir: outDir, ExtraRO: []string{in}, ExtraRW: []string{outDir}, DenyNet: true,
-	})
+	spec := sandbox.RunSpec{Args: args, WorkDir: outDir}
+	if cfg.Backend == "bwrap" {
+		spec.ExtraRO, spec.ExtraRW, spec.DenyNet = []string{in}, []string{outDir}, true
+	}
+	cmd, err := sandbox.BuildCommand(ctx, cfg, spec)
 	if err != nil {
 		return "", fail(policy.SandboxError, err.Error())
 	}

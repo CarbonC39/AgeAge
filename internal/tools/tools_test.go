@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"ageage/internal/netpolicy"
 	"ageage/internal/policy"
 	"ageage/internal/sandbox"
 	"ageage/internal/store"
@@ -115,11 +117,13 @@ func TestNetworkPolicy(t *testing.T) {
 		"0.0.0.0", "0.255.255.255", "240.0.0.0", "255.255.255.255", "224.1.2.3",
 		"::", "::1", "fc00::1", "fd12::5", "fe80::1", "ff02::1", "64:ff9b::808:808",
 		"::ffff:127.0.0.1", "::ffff:100.64.0.1",
+		"100::1", "2001::1", "2001:db8::1", "2002::1", "64:ff9b:1::1", "::ffff:0:808:808", "fec0::1",
+		"192.0.0.1", "192.0.2.1", "192.88.99.1", "198.51.100.1", "203.0.113.1",
 	}
 	for _, addr := range blocked {
 		t.Run(addr, func(t *testing.T) {
 			u := &url.URL{Scheme: "https", Host: net.JoinHostPort(addr, "443")}
-			if err := policy.ValidateURL(t.Context(), u); !errors.Is(err, errNetworkPolicy) {
+			if err := policy.ValidateURL(t.Context(), u); !errors.Is(err, netpolicy.ErrBlocked) {
 				t.Fatalf("ValidateURL(%s) = %v", u, err)
 			}
 		})
@@ -129,7 +133,7 @@ func TestNetworkPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := policy.ValidateURL(t.Context(), u); !errors.Is(err, errNetworkPolicy) {
+		if err := policy.ValidateURL(t.Context(), u); !errors.Is(err, netpolicy.ErrBlocked) {
 			t.Fatalf("ValidateURL(%s) = %v", u, err)
 		}
 	}
@@ -147,14 +151,14 @@ func TestNetworkPolicy(t *testing.T) {
 func TestNetworkPolicyRebinding(t *testing.T) {
 	var lookups, dials int
 	network := &NetworkPolicy{
-		resolver: resolveFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		Resolver: resolveFunc(func(context.Context, string, string) ([]netip.Addr, error) {
 			lookups++
 			if lookups == 2 {
 				return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("127.0.0.1")}, nil
 			}
 			return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
 		}),
-		dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+		Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
 			dials++
 			if addr != "8.8.8.8:80" {
 				t.Errorf("dial address = %q", addr)
@@ -166,7 +170,7 @@ func TestNetworkPolicyRebinding(t *testing.T) {
 	if err := network.ValidateURL(t.Context(), u); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := network.DialContext(t.Context(), "tcp", "public.example:80"); !errors.Is(err, errNetworkPolicy) || dials != 0 {
+	if _, err := network.DialContext(t.Context(), "tcp", "public.example:80"); !errors.Is(err, netpolicy.ErrBlocked) || dials != 0 {
 		t.Fatalf("rebound lookup produced %d dials and error %v", dials, err)
 	}
 	_, _ = network.DialContext(t.Context(), "tcp", "public.example:80")
@@ -215,13 +219,13 @@ func newHTTPTestServer(t *testing.T, handler http.Handler) *httptest.Server {
 func testNetwork(t *testing.T, server *httptest.Server) *NetworkPolicy {
 	t.Helper()
 	network := &NetworkPolicy{
-		resolver: resolveFunc(func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		Resolver: resolveFunc(func(_ context.Context, _, host string) ([]netip.Addr, error) {
 			if host != "public.example" {
 				return nil, fmt.Errorf("unexpected test host %q", host)
 			}
 			return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
 		}),
-		dial: func(ctx context.Context, protocol, address string) (net.Conn, error) {
+		Dial: func(ctx context.Context, protocol, address string) (net.Conn, error) {
 			if address != "8.8.8.8:80" {
 				return nil, fmt.Errorf("unexpected test address %q", address)
 			}
@@ -241,11 +245,7 @@ func testNetwork(t *testing.T, server *httptest.Server) *NetworkPolicy {
 			}
 		},
 	}
-	t.Cleanup(func() {
-		if network.transport != nil {
-			network.transport.CloseIdleConnections()
-		}
-	})
+	t.Cleanup(network.CloseIdleConnections)
 	return network
 }
 
@@ -377,7 +377,7 @@ func TestFileWriteAndEdit(t *testing.T) {
 	execute(t, ctx, write, map[string]any{"path": "notes", "content": "updated"})
 	execute(t, ctx, write, map[string]any{"path": "new", "content": "new file"})
 	info, err = os.Stat(filepath.Join(dir, "new"))
-	if err != nil || info.Mode().Perm() != 0644 {
+	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("new file mode: %v, %v", info, err)
 	}
 	writeFixture(t, dir, ".git/config", "private", 0600)
@@ -473,6 +473,8 @@ func TestBash(t *testing.T) {
 	if len(result.Text) != 9000 {
 		t.Fatalf("captured %d bytes, want 9000", len(result.Text))
 	}
+	result = execute(t, t.Context(), bash, map[string]any{"command": "printf stdout; printf stderr >&2; exit 7"})
+	requireText(t, result.Text, "exit_code: 7", "stdout", "stderr")
 	_, err := invoke(t.Context(), bash, map[string]any{"command": "sleep 5", "timeout_seconds": 1})
 	requireCategory(t, err, policy.Timeout)
 }
@@ -633,36 +635,19 @@ func TestMemoryWrite(t *testing.T) {
 	execute(t, ctx, write, map[string]any{"target": "context", "mode": "replace", "content": strings.Repeat("\u20ac", 2000)})
 	_, err = invoke(ctx, write, map[string]any{"target": "context", "mode": "replace", "content": strings.Repeat("\u20ac", 2001)})
 	requireText(t, requireCategory(t, err, "limit_exceeded").Message, "2001 runes", "2000 runes")
+	execute(t, ctx, NewContextUpdate(write), map[string]any{"mode": "append", "content": ""})
 	result := execute(t, ctx, read, map[string]any{"target": "context"})
 	if result.Text != strings.Repeat("\u20ac", 2000) {
 		t.Fatal("rejected update changed session context")
 	}
+	execute(t, ctx, NewContextUpdate(write), map[string]any{"mode": "replace", "content": "updated context"})
+	requireText(t, execute(t, ctx, read, map[string]any{"target": "context"}).Text, "updated context")
 	if len(NewMemoryTools(MemoryOptions{Preload: true})) != 1 {
 		t.Fatal("preloaded memory exposes memory_read")
 	}
 	info, err := write.(policy.ActionClassifier).ClassifyAction(json.RawMessage(`{"target":"context","mode":"replace","content":"new"}`))
 	if err != nil || info.ActionKey != "context/replace" || !info.Meta.Idempotent {
 		t.Fatalf("memory action = %+v, %v", info, err)
-	}
-}
-
-func TestUpdateTodos(t *testing.T) {
-	var stored []Todo
-	tool := NewUpdateTodos(func(_ context.Context, todos []Todo) error {
-		stored = todos
-		return nil
-	})
-	items := []Todo{{"one", "pending"}, {"two", "in_progress"}, {"three", "done"}}
-	execute(t, t.Context(), tool, map[string]any{"todos": items})
-	if !reflect.DeepEqual(stored, items) {
-		t.Fatalf("stored %+v, want %+v", stored, items)
-	}
-	for _, bad := range []any{[]Todo{{"invalid", "blocked"}}, []map[string]any{{"task": "x", "status": "pending", "extra": true}}, nil} {
-		_, err := invoke(t.Context(), tool, map[string]any{"todos": bad})
-		requireCategory(t, err, policy.InvalidArgs)
-	}
-	if !reflect.DeepEqual(stored, items) {
-		t.Fatalf("invalid update changed stored items: %+v", stored)
 	}
 }
 
@@ -680,17 +665,6 @@ func TestInteractionAndPackCallbacks(t *testing.T) {
 	_, err := invoke(WithScope(t.Context(), Scope{Unattended: true}), ask, map[string]any{"question": "Unattended?"})
 	requireCategory(t, err, policy.PermissionDenied)
 
-	delegate := NewDelegate(func(_ context.Context, args DelegateRequest) (string, error) {
-		if args.Task != "Summarize" || args.Tier != "fast" || args.MaxIterations != 10 ||
-			!reflect.DeepEqual(args.Tools, []string{"file_read"}) {
-			t.Fatalf("unexpected delegate request: %+v", args)
-		}
-		return "Summary", nil
-	})
-	if !delegate.Meta().ReadOnly {
-		t.Fatal("delegation is not marked read-only")
-	}
-	requireText(t, execute(t, t.Context(), delegate, map[string]any{"task": "Summarize", "tier": "fast", "tools": []string{"file_read"}}).Text, "Summary")
 	open := NewOpenPack(func(context.Context) []string { return []string{"report", "search", "notes"} },
 		func(_ context.Context, name string) (string, error) { return "Opened " + name, nil })
 	requireText(t, execute(t, t.Context(), open, map[string]any{"name": "report"}).Text, "Opened report")
@@ -745,10 +719,10 @@ func TestDispatchUsesPathRulesAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := policy.DispatchRequest{Tool: "grep", Args: `{"pattern":"test"}`}
-	_, err = Dispatch(t.Context(), dispatcher, req)
+	_, err = dispatcher.Dispatch(WithScope(t.Context(), Scope{SessionID: req.SessionID, RoomID: req.RoomID, ThreadID: req.ThreadID, RunID: req.RunID}), req)
 	requireCategory(t, err, policy.PermissionDenied)
 	req = policy.DispatchRequest{Tool: "file_read", Args: `{"path":".ageage/docs/runtime.md"}`, SessionID: session.ID}
-	result, err := Dispatch(t.Context(), dispatcher, req)
+	result, err := dispatcher.Dispatch(WithScope(t.Context(), Scope{SessionID: req.SessionID, RoomID: req.RoomID, ThreadID: req.ThreadID, RunID: req.RunID}), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -758,7 +732,7 @@ func TestDispatchUsesPathRulesAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Args = fmt.Sprintf(`{"path":"attachment:%s"}`, file.Ref)
-	result, err = Dispatch(t.Context(), dispatcher, req)
+	result, err = dispatcher.Dispatch(WithScope(t.Context(), Scope{SessionID: req.SessionID, RoomID: req.RoomID, ThreadID: req.ThreadID, RunID: req.RunID}), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -828,3 +802,107 @@ func TestLinePagePropagatesReadError(t *testing.T) {
 type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestANSIArchiveAndDeleteRecreate(t *testing.T) {
+	storage, session, ctx := sessionFixture(t)
+	dir, roots := workspace(t)
+	log := "\x1b[31merror\x1b[0m\b\f\v\n"
+	ref, err := storage.StageStream(ctx, session.ID, "tool_output", "output.txt", "text/plain", strings.NewReader(log), int64(len(log)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := NewFileRead(FileReadOptions{Roots: roots, Store: storage})
+	for _, mode := range []string{"line", "byte"} {
+		requireText(t, execute(t, ctx, read, map[string]any{"path": "attachment:" + ref.Ref, "mode": mode}).Text, "error")
+	}
+	writeFixture(t, dir, "notes", "old", 0600)
+	execute(t, ctx, read, map[string]any{"path": "notes"})
+	execute(t, ctx, NewFileDelete(roots), map[string]any{"path": "notes"})
+	execute(t, ctx, NewFileWrite(roots), map[string]any{"path": "notes", "content": "recreated"})
+}
+
+func TestFileWritePrivateCreationAndOrdinaryModePreservation(t *testing.T) {
+	dir, roots := workspace(t)
+	write := NewFileWrite(roots)
+	path := filepath.Join(dir, "new.txt")
+	execute(t, t.Context(), write, map[string]any{"path": path, "content": "private"})
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm()&0077 != 0 {
+		t.Fatalf("new file is not private: %v, %v", info, err)
+	}
+	if err := os.Chmod(path, 0640|os.ModeSetuid|os.ModeSetgid|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"path": path, "content": "replaced"}
+	execute(t, t.Context(), write, args)
+	info, err = os.Stat(path)
+	if err != nil || info.Mode() != 0640 {
+		t.Fatalf("replacement mode: %v, %v", info, err)
+	}
+}
+
+func TestReadOnlyConfigFileGrant(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	writeFixture(t, dir, "config.toml", "[sandbox]\n", 0600)
+	roots, err := NewRootSet(RootOptions{RO: []string{path}, ConfigDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roots.Close()
+	f, _, err := roots.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := roots.file(path, true); err == nil {
+		t.Fatal("read-only config grant allows writes")
+	}
+}
+
+func TestConverterWithoutSandbox(t *testing.T) {
+	dir, roots := workspace(t)
+	writeFixture(t, dir, "raw.pdf", "%PDF-1.7\nexample", 0600)
+	converter := NewConverter(ConverterOptions{Sandbox: sandbox.Config{Backend: "none", Network: "allow"}, TempDir: t.TempDir(),
+		Commands: map[string]ConverterCommand{"pdf": {Command: "sh", Args: []string{"-c", `printf 'converted\n' > "$1"`, "sh", "{output}"}}}})
+	result := execute(t, t.Context(), NewFileRead(FileReadOptions{Roots: roots, Converter: converter}), map[string]any{"path": "raw.pdf"})
+	requireText(t, result.Text, "converted")
+}
+
+func TestLinePaginationHonorsByteLimitAndReportsOffset(t *testing.T) {
+	opts := FileReadOptions{}
+	input := "first\nsecond line\nlast\n"
+	_, err := opts.textPage(t.Context(), strings.NewReader(input), int64(len(input)), fileReadArgs{StartLine: 2, MaxBytes: 5})
+	envelope := requireCategory(t, err, "limit_exceeded")
+	requireText(t, envelope.Hint, "start_byte=6")
+	got, err := opts.textPage(t.Context(), strings.NewReader(input), int64(len(input)), fileReadArgs{Mode: "line", MaxBytes: 9})
+	if err != nil || !strings.Contains(got.Text, "next_line=2\n1: first") {
+		t.Fatalf("result=%+v error=%v", got, err)
+	}
+}
+
+func TestDeliveryMIMEPrefersSpecificTypes(t *testing.T) {
+	for _, tc := range []struct{ name, staged, detected, want string }{
+		{"report.docx", "", "application/zip", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{"plot.svg", "text/plain", "text/plain", "image/svg+xml"},
+		{"report", "text/csv; charset=utf-8", "text/plain", "text/csv"},
+		{"image.txt", "", "image/png", "image/png"},
+	} {
+		if got := deliveryMIME(tc.name, tc.staged, tc.detected); got != tc.want {
+			t.Errorf("MIME for %q = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	requireCategory(t, structured(errors.New("file exceeds the homeserver upload limit")), "limit_exceeded")
+}
+
+func TestPassiveChallengeScriptDoesNotBlockNormalPage(t *testing.T) {
+	html := "<html><title>Article</title><script src='/cdn-cgi/challenge-platform/script.js'></script><p>Article body</p></html>"
+	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/html"}}}
+	if challengePage(response, bufio.NewReader(strings.NewReader(html))) {
+		t.Fatal("ordinary article identified as a bot challenge")
+	}
+	response.StatusCode = http.StatusForbidden
+	if !challengePage(response, bufio.NewReader(strings.NewReader(html))) {
+		t.Fatal("missing challenge on forbidden response")
+	}
+}

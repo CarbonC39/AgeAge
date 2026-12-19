@@ -29,7 +29,7 @@ type FileReadOptions struct {
 type fileReadArgs struct {
 	Path      string `json:"path"`
 	Mode      string `json:"mode"`
-	StartLine int    `json:"start_line"`
+	StartLine int64  `json:"start_line"`
 	LineCount int    `json:"line_count"`
 	StartByte *int64 `json:"start_byte"`
 	MaxBytes  int    `json:"max_bytes"`
@@ -52,9 +52,9 @@ func virtualDoc(roots *RootSet, path string) (string, bool) {
 func NewFileRead(options FileReadOptions) policy.Tool {
 	meta := readMeta("file_read")
 	parameters := object(schema{
-		"path": nonempty(), "mode": choice("line", "byte"),
-		"start_line": integer(1, int(^uint(0)>>1)), "line_count": integer(1, 1000),
-		"start_byte": integer(0, int(^uint(0)>>1)), "max_bytes": integer(1, maxReadBytes),
+		"path": described("File path or staged attachment reference.", nonempty()), "mode": described("Read by numbered lines or byte offsets.", choice("line", "byte")),
+		"start_line": described("One-based line number for this page.", integer(1, 1<<53-1)), "line_count": described("Maximum lines to return.", integer(1, 1000)),
+		"start_byte": described("Zero-based byte offset for this page.", integer(0, 1<<53-1)), "max_bytes": described("Maximum bytes in this page.", integer(1, maxReadBytes)),
 	}, "path")
 	return classifiedTool[fileReadArgs]{
 		tool: tool[fileReadArgs]{meta, "Read a local file, runtime document, or session attachment.", parameters,
@@ -184,10 +184,10 @@ func (o FileReadOptions) textPage(ctx context.Context, reader io.ReadSeeker, tot
 	if budget <= 0 || budget > maxReadBytes {
 		budget = maxReadBytes
 	}
-	if args.Mode == "byte" || (args.Mode == "" && (args.StartByte != nil || args.MaxBytes > 0)) {
-		if args.MaxBytes > 0 {
-			budget = min(budget, args.MaxBytes)
-		}
+	if args.MaxBytes > 0 {
+		budget = min(budget, args.MaxBytes)
+	}
+	if args.Mode == "byte" || (args.Mode == "" && (args.StartByte != nil || (args.MaxBytes > 0 && args.StartLine == 0 && args.LineCount == 0))) {
 		var start int64
 		if args.StartByte != nil {
 			start = *args.StartByte
@@ -219,6 +219,20 @@ func sniff(file io.ReadSeeker) (string, error) {
 		return "", err
 	}
 	mediaType, _, _ := strings.Cut(http.DetectContentType(sample[:n]), ";")
+	if mediaType == "application/octet-stream" && !strings.ContainsRune(string(sample[:n]), 0) {
+		text := sample[:n]
+		for len(text) > 0 {
+			if !utf8.FullRune(text) && n == len(sample) {
+				break
+			}
+			r, size := utf8.DecodeRune(text)
+			if r == utf8.RuneError && size == 1 {
+				return mediaType, nil
+			}
+			text = text[size:]
+		}
+		return "text/plain", nil
+	}
 	return mediaType, nil
 }
 
@@ -263,7 +277,7 @@ func NewFileWrite(roots *RootSet) policy.Tool {
 	meta := policy.ToolMeta{Name: "file_write", Idempotent: true, Risk: policy.Medium}
 	return classifiedTool[fileWriteArgs]{
 		tool: tool[fileWriteArgs]{meta, "Atomically replace the contents of a writable file.",
-			object(schema{"path": nonempty(), "content": str()}, "path", "content"),
+			object(schema{"path": described("File path or staged attachment reference.", nonempty()), "content": described("Text to write.", str())}, "path", "content"),
 			func(ctx context.Context, args fileWriteArgs) (policy.ToolResult, error) {
 				return mutateFile(ctx, roots, args.Path, false, func(_ string) (string, string, error) {
 					return args.Content, fmt.Sprintf("Wrote %d bytes.", len(args.Content)), nil
@@ -287,7 +301,7 @@ func NewFileEdit(roots *RootSet) policy.Tool {
 	meta := policy.ToolMeta{Name: "file_edit", Risk: policy.Medium}
 	return classifiedTool[fileEditArgs]{
 		tool: tool[fileEditArgs]{meta, "Replace an exact match in a writable file and return surrounding lines.",
-			object(schema{"path": nonempty(), "old_text": nonempty(), "new_text": str(), "replace_all": boolean()}, "path", "old_text", "new_text"),
+			object(schema{"path": described("File path or staged attachment reference.", nonempty()), "old_text": described("Exact text to replace.", nonempty()), "new_text": described("Replacement text.", str()), "replace_all": described("Replace every occurrence of the matching text.", boolean())}, "path", "old_text", "new_text"),
 			func(ctx context.Context, args fileEditArgs) (policy.ToolResult, error) {
 				return mutateFile(ctx, roots, args.Path, true, func(old string) (string, string, error) {
 					return editText(ctx, old, args)
@@ -385,7 +399,7 @@ func editText(ctx context.Context, old string, args fileEditArgs) (string, strin
 	}
 	updated := strings.ReplaceAll(old, args.OldText, args.NewText)
 	start := max(1, lines[0]-2)
-	page, err := readLinePage(ctx, strings.NewReader(updated), start, 5+min(20, strings.Count(args.NewText, "\n")), 4096)
+	page, err := readLinePage(ctx, strings.NewReader(updated), int64(start), 5+min(20, strings.Count(args.NewText, "\n")), 4096)
 	if err != nil {
 		var envelope *policy.ErrorEnvelope
 		if errors.As(err, &envelope) && envelope.Category == "limit_exceeded" {
@@ -407,7 +421,7 @@ func NewFileDelete(roots *RootSet) policy.Tool {
 	type arguments struct{ Path string }
 	meta := policy.ToolMeta{Name: "file_delete", Risk: policy.High}
 	return classifiedTool[arguments]{
-		tool: tool[arguments]{meta, "Delete a regular file from a writable mount.", object(schema{"path": nonempty()}, "path"),
+		tool: tool[arguments]{meta, "Delete a regular file from a writable mount.", object(schema{"path": described("File path or staged attachment reference.", nonempty())}, "path"),
 			func(ctx context.Context, args arguments) (policy.ToolResult, error) {
 				roots.writeMu.Lock()
 				defer roots.writeMu.Unlock()
@@ -429,6 +443,7 @@ func NewFileDelete(roots *RootSet) policy.Tool {
 				if err := file.root.Remove(file.name); err != nil {
 					return policy.ToolResult{}, err
 				}
+				roots.mtime.Forget(ScopeFromContext(ctx).SessionID, file.path)
 				return policy.ToolResult{Text: "Deleted the file."}, nil
 			}},
 		classify: func(args arguments) (policy.ActionInfo, error) {

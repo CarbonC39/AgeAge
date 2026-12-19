@@ -18,7 +18,7 @@ type chatHistoryArgs struct {
 
 func NewChatHistory(storage *store.Store) policy.Tool {
 	return tool[chatHistoryArgs]{readMeta("chat_history"), "Search recent conversation history in the current room or thread.",
-		object(schema{"scope": choice("room", "thread"), "sender": nonempty(), "query": str(), "limit": integer(1, 100)}),
+		object(schema{"scope": described("Choose which conversation messages to include.", choice("room", "thread")), "sender": described("Filter messages by sender ID.", nonempty()), "query": described("Search terms.", str()), "limit": described("Maximum number of items to return.", integer(1, 100))}),
 		func(ctx context.Context, args chatHistoryArgs) (policy.ToolResult, error) {
 			session, err := sessionFor(ctx, storage)
 			if err != nil {

@@ -24,8 +24,8 @@ func NewGrep(cfg sandbox.Config, roots *RootSet) policy.Tool {
 	meta := readMeta("grep")
 	return classifiedTool[grepArgs]{
 		tool: tool[grepArgs]{meta, "Search file contents with a regular expression.",
-			object(schema{"pattern": nonempty(), "path": nonempty(), "include": nonempty(),
-				"case_sensitive": boolean(), "context_lines": integer(0, 100)}, "pattern"),
+			object(schema{"pattern": described("Regular expression to match in file content.", nonempty()), "path": described("File or directory path, or a staged reference where supported.", nonempty()), "include": described("Glob that limits which files are searched.", nonempty()),
+				"case_sensitive": described("Match letter case.", boolean()), "context_lines": described("Number of lines around each match.", integer(0, 100))}, "pattern"),
 			func(ctx context.Context, args grepArgs) (policy.ToolResult, error) {
 				path, err := searchPath(roots, args.Path, false)
 				if err != nil {
@@ -72,8 +72,8 @@ func NewGlob(cfg sandbox.Config, roots *RootSet) policy.Tool {
 	meta := readMeta("glob")
 	return classifiedTool[globArgs]{
 		tool: tool[globArgs]{meta, "Find files or directories by glob pattern.",
-			object(schema{"pattern": nonempty(), "path": nonempty(), "type": choice("file", "dir", "any"),
-				"max_results": integer(1, 1000)}, "pattern"),
+			object(schema{"pattern": described("Glob pattern to match against paths.", nonempty()), "path": described("File or directory path, or a staged reference where supported.", nonempty()), "type": described("Choose the requested kind of result.", choice("file", "dir", "any")),
+				"max_results": described("Maximum number of search results.", integer(1, 1000))}, "pattern"),
 			func(ctx context.Context, args globArgs) (policy.ToolResult, error) {
 				path, err := searchPath(roots, args.Path, true)
 				if err != nil {

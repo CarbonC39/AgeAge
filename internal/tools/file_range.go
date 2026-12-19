@@ -23,16 +23,18 @@ type textPage struct {
 	eof  bool
 }
 
-func readLinePage(ctx context.Context, input io.Reader, start, count, budget int) (textPage, error) {
+func readLinePage(ctx context.Context, input io.Reader, start int64, count, budget int) (textPage, error) {
 	reader := bufio.NewReaderSize(input, budget+2)
 	var out strings.Builder
-	line := 1
+	line := int64(1)
+	var offset int64
 	for ; line < start; line++ {
 		for {
 			if err := ctx.Err(); err != nil {
 				return textPage{}, err
 			}
 			data, err := reader.ReadSlice('\n')
+			offset += int64(len(data))
 			if errors.Is(err, io.EOF) {
 				if len(data) > 0 {
 					line++
@@ -72,7 +74,7 @@ func readLinePage(ctx context.Context, input io.Reader, start, count, budget int
 				return textPage{}, &policy.ErrorEnvelope{
 					Category: "limit_exceeded",
 					Message:  fmt.Sprintf("Line %d exceeds the %d-byte line budget.", line, budget),
-					Hint:     "Use byte mode to read this line in pages.",
+					Hint:     fmt.Sprintf("Use mode=byte with start_byte=%d to read this line in pages.", offset),
 				}
 			}
 			return textPage{out.String(), int64(line), false}, nil

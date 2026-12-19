@@ -15,23 +15,23 @@ import (
 )
 
 // Scope carries trusted runtime information. Callers attach it before dispatch.
-type Scope struct {
-	SessionID, RoomID, ThreadID, RunID string
-	Unattended                         bool
-}
-
-type scopeKey struct{}
+type Scope = policy.CallerScope
 
 func WithScope(ctx context.Context, scope Scope) context.Context {
-	return context.WithValue(ctx, scopeKey{}, scope)
+	return policy.WithCallerScope(ctx, scope)
 }
 
 func ScopeFromContext(ctx context.Context) Scope {
-	scope, _ := ctx.Value(scopeKey{}).(Scope)
+	scope, _ := policy.CallerScopeFromContext(ctx)
 	return scope
 }
 
 type schema map[string]any
+
+func described(description string, spec schema) schema {
+	spec["description"] = description
+	return spec
+}
 
 func object(properties schema, required ...string) schema {
 	s := schema{"type": "object", "properties": properties, "additionalProperties": false}
@@ -45,7 +45,7 @@ func choice(values ...string) schema {
 	return schema{"type": "string", "enum": values}
 }
 
-func integer(minimum, maximum int) schema {
+func integer(minimum, maximum int64) schema {
 	return schema{"type": "integer", "minimum": minimum, "maximum": maximum}
 }
 
@@ -107,7 +107,7 @@ func validate(s schema, value any, field string) error {
 			return invalid()
 		}
 		v, err := n.Int64()
-		if err != nil || v < int64(s["minimum"].(int)) || v > int64(s["maximum"].(int)) {
+		if err != nil || v < s["minimum"].(int64) || v > s["maximum"].(int64) {
 			return invalid()
 		}
 	case "boolean":
@@ -219,7 +219,7 @@ func structured(err error) error {
 	if errors.Is(err, os.ErrPermission) {
 		return fail(policy.PermissionDenied, err.Error())
 	}
-	if errors.Is(err, store.ErrStagedQuota) || errors.Is(err, store.ErrStagedTooLarge) {
+	if errors.Is(err, store.ErrStagedQuota) || errors.Is(err, store.ErrStagedTooLarge) || strings.Contains(strings.ToLower(err.Error()), "upload limit") {
 		return fail("limit_exceeded", err.Error())
 	}
 	return fail(policy.Internal, err.Error())

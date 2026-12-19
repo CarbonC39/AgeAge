@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -31,7 +33,7 @@ func NewBash(cfg sandbox.Config, roots *RootSet) policy.Tool {
 	}
 	return classifiedTool[bashArgs]{
 		tool: tool[bashArgs]{meta, "Run a shell command inside the configured sandbox.",
-			object(schema{"command": nonempty(), "cwd": nonempty(), "timeout_seconds": integer(1, 600)}, "command"),
+			object(schema{"command": described("Shell command to execute.", nonempty()), "cwd": described("Working directory for the command.", nonempty()), "timeout_seconds": described("Maximum time to wait, in seconds.", integer(1, 600))}, "command"),
 			func(ctx context.Context, args bashArgs) (policy.ToolResult, error) {
 				dir, err := workDir(args.CWD)
 				if err != nil {
@@ -46,6 +48,18 @@ func NewBash(cfg sandbox.Config, roots *RootSet) policy.Tool {
 				stdout, stderr, truncated, err := sandbox.RunCaptured(ctx, cmd, commandCaptureLimit)
 				result := policy.ToolResult{Text: commandOutput(stdout, stderr, truncated)}
 				if err != nil {
+					if ctx.Err() != nil {
+						return result, ctx.Err()
+					}
+					if cmd.Process == nil {
+						return result, fail(policy.SandboxError, err.Error())
+					}
+					var exit *exec.ExitError
+					sandboxFailure := cfg.Backend == "bwrap" && strings.HasPrefix(strings.TrimSpace(string(stderr[:min(1024, len(stderr))])), "bwrap:")
+					if errors.As(err, &exit) && exit.ExitCode() > 0 && !sandboxFailure {
+						result.Text = fmt.Sprintf("exit_code: %d\n%s", exit.ExitCode(), result.Text)
+						return result, nil
+					}
 					return result, processFailure(ctx, err, stderr, "Shell command")
 				}
 				return result, nil

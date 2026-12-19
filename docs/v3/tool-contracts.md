@@ -42,7 +42,7 @@ All tool failures return a structured error envelope (never unstructured panics 
 | `rate_limited` | Upstream HTTP 429 or Matrix rate limit | `true` |
 | `limit_exceeded` | Upload exceeds `m.upload.size`, `MEMORY.md` > 6 KB, `context_md` > 2,000 chars, `max_open_packs` reached, vision limit exceeded | `false` |
 | `network_blocked` | Blocked by `netpolicy` (private/loopback/link-local/special-use IP or disallowed domain) | `false` |
-| `upstream_error` | Upstream HTTP 5xx, MCP server error, or converter exit non-zero | `true` |
+| `upstream_error` | Upstream HTTP, MCP, converter or process error | Only for transient failures |
 | `internal` | Unexpected runtime or storage error | `false` |
 
 ## Output Truncation Budgets
@@ -68,7 +68,7 @@ All tool failures return a structured error envelope (never unstructured panics 
 
 ## Pack: `fs` (Always-on default)
 
-All `fs` tools use Go `os.OpenRoot` scoped to configured `ro`/`rw` roots, reject non-regular files (devices, FIFOs, sockets), and unconditionally exclude `.git/**`, `$DATA/ageage.db`, `master.key`, `credentials.toml`, and `daemon.sock`.
+All `fs` tools use Go `os.OpenRoot` scoped to configured `ro`/`rw` roots, reject non-regular files (devices, FIFOs, sockets), and exclude `.git` components and configured instance paths for the database, credentials, runtime files, memory and staged data. Unrelated files with the same names remain accessible.
 
 ### `file_read`
 - **Risk**: `read` · **Idempotent**: `true`
@@ -173,7 +173,7 @@ All `fs` tools use Go `os.OpenRoot` scoped to configured `ro`/`rw` roots, reject
 
 ### `bash`
 - **Risk**: `exec` · **Idempotent**: `false`
-- **Behavior**: Runs `/bin/sh -c <command>` inside `bwrap` (`sandbox.backend = "bwrap"`, fail-closed; `--tmpfs $HOME` and `--tmpfs /tmp` mounted before sub-path binds; `--unshare-pid --die-with-parent`; strict env whitelist). When `sandbox.backend = "none"` is explicitly set, uses `Setpgid` + process-group kill. Output streams to `staged/` and returns `<= 8 KB` (2 KB head + ~5.5 KB tail + ref). Approval card lists all writable mounts. Credentials are **never** auto-injected into `bash`.
+- **Behavior**: Runs `/bin/sh -c <command>` inside `bwrap` (`sandbox.backend = "bwrap"`, fail-closed; `--tmpfs $HOME` and `--tmpfs /tmp` mounted before sub-path binds; `--unshare-pid --die-with-parent`; strict env whitelist). When `sandbox.backend = "none"` is explicitly set, uses `Setpgid` + process-group kill. Output streams to `staged/` and returns `<= 8 KB` (2 KB head + ~5.5 KB tail + ref). The approval card lists the quoted command, working directory, network setting and writable mounts. See [sandbox limits and proxy requirements](../config.md#bwrap-fhs-and-nixos-behavior). Credentials are **never** auto-injected into `bash`.
 - **JSON Schema**:
 ```json
 {

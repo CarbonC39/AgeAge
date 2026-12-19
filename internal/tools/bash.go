@@ -49,7 +49,7 @@ func NewBash(cfg sandbox.Config, roots *RootSet) policy.Tool {
 				result := policy.ToolResult{Text: commandOutput(stdout, stderr, truncated)}
 				if err != nil {
 					var exit *exec.ExitError
-					sandboxFailure := cfg.Backend == "bwrap" && strings.HasPrefix(strings.TrimSpace(string(stderr[:min(1024, len(stderr))])), "bwrap:")
+					sandboxFailure := cfg.Backend == "bwrap" && sandboxDiagnostic(strings.TrimSpace(string(stderr[:min(1024, len(stderr))])))
 					if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() > 0 && !sandboxFailure {
 						result.Text = fmt.Sprintf("exit_code: %d%s\n%s", exit.ExitCode(), exitSignalHint(exit.ExitCode()), result.Text)
 						return result, nil
@@ -89,7 +89,7 @@ func processFailure(ctx context.Context, err error, stderr []byte, label string)
 		failure = retry(policy.Timeout, label+" timed out.")
 	case errors.Is(ctx.Err(), context.Canceled):
 		failure = fail(policy.Timeout, label+" was canceled.")
-	case strings.HasPrefix(diagnostic, "bwrap:"):
+	case sandboxDiagnostic(diagnostic):
 		return fail(policy.SandboxError, label+" sandbox failed: "+diagnostic)
 	case errors.As(err, &exit):
 		message := fmt.Sprintf("%s failed: %s%s.", label, exit, exitSignalHint(exit.ExitCode()))
@@ -104,4 +104,8 @@ func processFailure(ctx context.Context, err error, stderr []byte, label string)
 		failure.Message += " Standard error: " + diagnostic
 	}
 	return failure
+}
+
+func sandboxDiagnostic(text string) bool {
+	return strings.HasPrefix(text, "bwrap:") || strings.Contains(text, "\nbwrap:") || strings.HasPrefix(text, "Failed to connect to") || strings.HasPrefix(text, "Failed to start transient")
 }

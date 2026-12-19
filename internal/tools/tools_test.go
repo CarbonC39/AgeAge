@@ -760,6 +760,11 @@ func TestConverterSandboxAndCache(t *testing.T) {
 	writeFixture(t, dir, "document.pdf", "%PDF-1.7\nfixture", 0600)
 	counter := filepath.Join(dir, "conversion-count")
 	bin := t.TempDir()
+	writeFixture(t, bin, "systemd-run", `#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != "sandbox" ]; do shift; done
+shift
+exec "$@"
+`, 0700)
 	writeFixture(t, bin, "bwrap", `#!/bin/sh
 set -eu
 network=

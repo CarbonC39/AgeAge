@@ -123,7 +123,7 @@ ageage cred keygen|list|add|set|remove --instance <name>
 
 Host binaries are probed only when their corresponding module is enabled:
 
-- `bwrap` (required when `sandbox.backend = "bwrap"`)
+- `bwrap` with user systemd and delegated cgroup v2 memory/pids controllers. Install `socat` for `network = "allow"`. See [sandbox requirements](docs/config.md#bwrap-fhs-and-nixos-behavior).
 - `rg` and `fd` (or `fdfind`) (required when `fs` search tools are enabled)
 
 ## Development & Tests

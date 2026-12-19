@@ -32,6 +32,12 @@ func TestBubblewrapMountOrderAndNetwork(t *testing.T) {
 	if err := os.WriteFile(bwrap, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(bwrap, filepath.Join(os.Getenv("PATH"), "systemd-run")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bwrap, filepath.Join(os.Getenv("PATH"), "socat")); err != nil {
+		t.Fatal(err)
+	}
 	for _, scenario := range []struct {
 		name, network string
 		runDeny       bool
@@ -58,7 +64,7 @@ func TestBubblewrapMountOrderAndNetwork(t *testing.T) {
 					t.Errorf("%s missing from command", flag)
 				}
 			}
-			if slices.Contains(cmd.Args, "--unshare-net") != scenario.wantDeny {
+			if !slices.Contains(cmd.Args, "--unshare-net") || (cmd.proxyDir == "") != scenario.wantDeny || !slices.Contains(cmd.Args, "--property=MemoryMax=512M") || !slices.Contains(cmd.Args, "--property=TasksMax=128") {
 				t.Fatalf("unexpected network flags: %v", cmd.Args)
 			}
 		})
@@ -213,6 +219,14 @@ func TestLiveBubblewrap(t *testing.T) {
 			if err := os.Mkdir(git, 0700); err != nil {
 				t.Fatal(err)
 			}
+			for _, name := range []string{"refs", "objects"} {
+				if err := os.Mkdir(filepath.Join(git, name), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(git, "HEAD"), []byte("ref: refs/heads/main\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(git, "config"), []byte("hidden"), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -224,8 +238,22 @@ func TestLiveBubblewrap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			script := `set -eu
+test ! -e "$HOME/unmounted"
+test ! -e "$HOME/notes/.git/config"
+git -C "$HOME/notes" status --porcelain
+! touch "$HOME/notes/.git/probe" 2>/dev/null
+printf mounted > "$HOME/notes/check"
+`
+			if network == "allow" {
+				script += `test "$http_proxy" = http://127.0.0.1:18080
+printf 'GET http://127.0.0.1/ HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | /run/ageage-relay - TCP4:127.0.0.1:18080 | grep '403 Forbidden'
+`
+			} else {
+				script += `test -z "${http_proxy:-}" && test ! -e /run/ageage-proxy.sock`
+			}
 			cmd, err := BuildCommand(ctx, cfg, RunSpec{
-				Args: []string{"sh", "-c", `test ! -e "$HOME/unmounted" && test ! -e "$HOME/notes/.git/config" && printf mounted > "$HOME/notes/check"`},
+				Args: []string{"sh", "-c", script},
 			})
 			if err != nil {
 				t.Fatal(err)

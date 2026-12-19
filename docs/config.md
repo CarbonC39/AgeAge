@@ -63,13 +63,15 @@ Declarative tool pack lists (`ageage init --minimal` populates the standard star
 | `backend` | string | `"bwrap"` | `"bwrap"` (fail-closed) or `"none"` (explicit opt-out with `Setpgid` process-group kill; requires `network = "allow"`). |
 | `rw` | string[] | `[]` | Directories mounted read-write into the sandbox and writable by `fs` tools. |
 | `ro` | string[] | `[]` | Directories mounted read-only into the sandbox and readable by `fs` tools. |
-| `network` | string | `"deny"` | `"deny"` or `"allow"`. Applies to `bash` only; HTTP tools always enforce `netpolicy` (blocking private, loopback, link-local, and special-use IPv4/IPv6 ranges). |
+| `network` | string | `"deny"` | `"deny"` or `"allow"`. Applies to `bash` only. With `bwrap`, `allow` provides a proxy for public HTTP on port 80 and CONNECT on port 443. Direct connections stay isolated. HTTP tools always enforce `netpolicy` (blocking private, loopback, link-local, and special-use IPv4/IPv6 ranges). |
 | `system_ro` | string[] | `[]` | Extra read-only system paths appended after auto-detected host paths. |
 
 ### `bwrap` FHS and NixOS Behavior
 
 - `--tmpfs $HOME` and `--tmpfs /tmp` are always mounted **before** any sub-path `--bind` or `--ro-bind` so user mounts are never shadowed.
-- Top-level `.git` directories inside writable mounts are masked with a read-only empty tmpfs.
+- Each command requires a user systemd manager, `systemd-run` with `--expand-environment=no`, cgroup v2 memory and pids controllers, and bubblewrap with `--disable-userns` and `--size`. Startup checks the effective limits for the whole command tree (512 MiB, no swap, 128 tasks). The private home and `/tmp` have 64 MiB and 128 MiB limits respectively.
+- Every command has an isolated network namespace. With `network = "allow"`, install `socat` for the in-sandbox relay. Proxy-aware clients use `http_proxy` and `https_proxy`. The proxy rejects private and local interface addresses after DNS resolution. CONNECT payloads are opaque. Raw TCP, UDP, and SSH clients have no direct egress. Keep host Unix sockets out of mounted directories.
+- Mount a standalone repository at its root for read-only `git status`, `diff`, and `log`. The index, refs and object history are visible to commands. Local Git configuration, logs and hooks are hidden. Linked worktrees with a `.git` file are rejected. This filtering covers mount roots only, so do not mount a parent containing sensitive nested repositories.
 - Host executable and library paths are auto-detected for FHS (`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc/ssl`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/resolv.conf`) and NixOS (`/nix/store`, `/run/current-system/sw`, `/etc/static`, `~/.nix-profile`).
 - `grep` (`rg`), `glob` (`fd`/`fdfind`), and document converters run read-only with `--unshare-net`.
 - All subprocesses run with `--unshare-pid --unshare-ipc --unshare-uts --new-session --die-with-parent` and a strict environment allowlist (never `os.Environ()`).

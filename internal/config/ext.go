@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"ageage/internal/sandbox"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -288,7 +290,7 @@ func Check(paths InstancePaths, cfg *Config, ext *ExtSnapshot, probeBwrap func(*
 			probeBwrap = smokeTestBwrap
 		}
 		if err := probeBwrap(cfg); err != nil {
-			add("sandbox.backend", fmt.Errorf("bwrap smoke test failed: %w; verify that unprivileged user namespaces are available", err))
+			add("sandbox.backend", fmt.Errorf("sandbox smoke test failed: %w", err))
 		}
 	}
 	slices.SortFunc(issues, func(a, b CheckIssue) int {
@@ -345,15 +347,9 @@ func hasExecutable(name string) bool {
 	return err == nil
 }
 
-func smokeTestBwrap(_ *Config) error {
+func smokeTestBwrap(cfg *Config) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bwrap", "--unshare-user", "--unshare-pid", "--die-with-parent",
-		"--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true")
-	cmd.Env = []string{"PATH=/usr/bin:/bin"}
-	output, err := cmd.CombinedOutput()
-	if err != nil && len(output) != 0 {
-		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(output)))
-	}
-	return err
+	sb := cfg.Sandbox
+	return sandbox.Probe(ctx, sandbox.Config{Backend: sb.Backend, Network: sb.Network, RW: sb.RW, RO: sb.RO, SystemRO: sb.SystemRO})
 }

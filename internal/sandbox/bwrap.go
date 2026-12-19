@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -26,18 +27,24 @@ type Config struct {
 }
 
 type RunSpec struct {
-	Args           []string
-	WorkDir        string
-	ExtraRO        []string
-	ExtraRW        []string
-	DenyNet        bool
-	Env            map[string]string
-	PassthroughEnv []string
+	Args               []string
+	WorkDir            string
+	ExtraRO            []string
+	ExtraRW            []string
+	DenyNet            bool
+	Env                map[string]string
+	PassthroughEnv     []string
+	proxySocket, relay string
+}
+
+type Command struct {
+	*exec.Cmd
+	proxyDir string
 }
 
 // BuildCommand creates a context-bound command. Config and RunSpec mounts are
 // trusted host paths supplied by the caller after policy evaluation.
-func BuildCommand(ctx context.Context, cfg Config, spec RunSpec) (*exec.Cmd, error) {
+func BuildCommand(ctx context.Context, cfg Config, spec RunSpec) (*Command, error) {
 	if len(spec.Args) == 0 || spec.Args[0] == "" {
 		return nil, errors.New("command executable is required")
 	}
@@ -45,6 +52,7 @@ func BuildCommand(ctx context.Context, cfg Config, spec RunSpec) (*exec.Cmd, err
 		return nil, errors.New("sandbox network must be allow or deny")
 	}
 	var cmd *exec.Cmd
+	var proxyDir string
 	switch cfg.Backend {
 	case "none":
 		if spec.DenyNet || cfg.Network == "deny" {
@@ -68,20 +76,34 @@ func BuildCommand(ctx context.Context, cfg Config, spec RunSpec) (*exec.Cmd, err
 		if err != nil {
 			return nil, fmt.Errorf("bubblewrap executable unavailable; install bwrap and add it to PATH: %w", err)
 		}
+		if cfg.Network == "allow" && !spec.DenyNet {
+			proxyDir = filepath.Join("/tmp", "ageage-proxy-"+rand.Text())
+			relay, err := exec.LookPath("socat")
+			if err != nil {
+				return nil, fmt.Errorf("sandbox network=allow requires socat: %w", err)
+			}
+			spec.relay, err = filepath.EvalSymlinks(relay)
+			if err != nil {
+				return nil, fmt.Errorf("resolve sandbox relay: %w", err)
+			}
+			spec.proxySocket = filepath.Join(proxyDir, "socket")
+			spec.Args = append([]string{"/bin/sh", "-c", proxyRelay, "sandbox"}, spec.Args...)
+		}
 		args, err := bubblewrapArgs(cfg, spec)
 		if err != nil {
 			return nil, err
 		}
-		cmd = exec.CommandContext(ctx, path, args...)
-		// bwrap constructs the tool environment from its --setenv arguments.
-		cmd.Env = []string{}
+		cmd, err = limitedCommand(ctx, path, args)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("sandbox backend must be bwrap or none")
 	}
 	setProcessGroup(cmd)
 	cmd.Cancel = groupCancellation(cmd)
 	cmd.WaitDelay = 3 * time.Second
-	return cmd, nil
+	return &Command{cmd, proxyDir}, nil
 }
 
 func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
@@ -101,11 +123,8 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		within("/proc", home) || within("/dev", home) {
 		return nil, errors.New("sandbox home must be an absolute directory separate from system mounts")
 	}
-	args := []string{"--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent", "--clearenv", "--proc", "/proc", "--dev", "/dev"}
-	if spec.DenyNet || cfg.Network == "deny" {
-		args = append(args, "--unshare-net")
-	}
-	args = append(args, "--tmpfs", "/tmp", "--tmpfs", home)
+	args := []string{"--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent", "--clearenv", "--proc", "/proc", "--dev", "/dev",
+		"--size", "134217728", "--tmpfs", "/tmp", "--size", "67108864", "--tmpfs", home}
 
 	systemPaths := []string{
 		"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ssl", "/etc/ca-certificates",
@@ -134,6 +153,7 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		systemRO[i] = path
 	}
 	mounts := make(map[string]string)
+	workspace := make(map[string]bool)
 	for _, group := range []struct {
 		flag  string
 		paths []string
@@ -169,6 +189,9 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 				return nil, fmt.Errorf("sandbox mount %q has conflicting access modes", name)
 			}
 			mounts[path] = group.flag
+			if slices.Contains(cfg.RW, name) || slices.Contains(cfg.RO, name) {
+				workspace[path] = true
+			}
 		}
 	}
 	// Mount parents first so nested mounts retain their own access modes.
@@ -179,15 +202,45 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		args = append(args, "--ro-bind", aliases[alias], alias)
 	}
 	for _, path := range slices.Sorted(maps.Keys(mounts)) {
-		if mounts[path] != "--bind" {
+		if !workspace[path] {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("inspect sandbox mount %q: %w", path, err)
+		}
+		if !info.IsDir() {
 			continue
 		}
 		git := filepath.Join(path, ".git")
-		if info, err := os.Lstat(git); err == nil && info.IsDir() {
-			args = append(args, "--tmpfs", git, "--remount-ro", git)
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		info, err = os.Lstat(git)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("sandbox requires a standalone repository at %q (.git must be a directory)", path)
+		}
+		// Provide the read-only history and index without exposing config,
+		// credential-bearing remotes, hooks or logs.
+		args = append(args, "--tmpfs", git)
+		for _, name := range []string{"HEAD", "index", "objects", "refs", "packed-refs", "shallow"} {
+			part := filepath.Join(git, name)
+			meta, err := os.Lstat(part)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !meta.IsDir() && !meta.Mode().IsRegular() {
+				return nil, fmt.Errorf("unsupported Git metadata at %q", part)
+			}
+			args = append(args, "--ro-bind", part, part)
+		}
+		args = append(args, "--remount-ro", git)
 	}
 
 	extra := maps.Clone(spec.Env)
@@ -195,6 +248,13 @@ func bubblewrapArgs(cfg Config, spec RunSpec) ([]string, error) {
 		extra = make(map[string]string)
 	}
 	extra["HOME"], extra["TMPDIR"] = home, "/tmp"
+	extra["GIT_OPTIONAL_LOCKS"] = "0"
+	if spec.proxySocket != "" {
+		args = append(args, "--ro-bind", spec.proxySocket, "/run/ageage-proxy.sock", "--ro-bind", spec.relay, "/run/ageage-relay")
+		for _, name := range []string{"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"} {
+			extra[name] = "http://127.0.0.1:18080"
+		}
+	}
 	env := SafeEnv(extra, spec.PassthroughEnv)
 	pathSet := false
 	for _, entry := range env {
@@ -249,6 +309,9 @@ func overlaps(a, b string) bool { return within(a, b) || within(b, a) }
 // Probe verifies that bwrap can create the configured sandbox and run a shell.
 func Probe(ctx context.Context, cfg Config) error {
 	if cfg.Backend == "none" {
+		if cfg.Network == "deny" {
+			return errors.New("network isolation requires the bwrap backend")
+		}
 		return nil
 	}
 	cmd, err := BuildCommand(ctx, cfg, RunSpec{Args: []string{"sh", "-c", "true"}})
@@ -264,6 +327,9 @@ func Probe(ctx context.Context, cfg Config) error {
 	}
 	diagnostic := strings.TrimSpace(string(stderr))
 	message := strings.ToLower(diagnostic)
+	if strings.Contains(message, "failed to connect to") || strings.Contains(message, "failed to start transient") || strings.Contains(message, "cgroup") {
+		return fmt.Errorf("sandbox resource isolation failed; check user systemd and delegated controllers: %w (%s)", err, diagnostic)
+	}
 	if strings.Contains(message, "namespace") || strings.Contains(message, "operation not permitted") ||
 		strings.Contains(message, "permission denied") || strings.Contains(message, "apparmor") {
 		return fmt.Errorf("bubblewrap probe failed; check unprivileged user namespaces, AppArmor, or LXC container restrictions: %w (%s)", err, diagnostic)
@@ -272,12 +338,24 @@ func Probe(ctx context.Context, cfg Config) error {
 }
 
 // RunCaptured captures at most maxBytes combined across stdout and stderr.
-func RunCaptured(ctx context.Context, cmd *exec.Cmd, maxBytes int) (stdout, stderr []byte, truncated bool, err error) {
+func RunCaptured(ctx context.Context, command *Command, maxBytes int) (stdout, stderr []byte, truncated bool, err error) {
 	if maxBytes < 0 {
 		return nil, nil, false, errors.New("capture limit must be nonnegative")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, false, err
+	}
+	cmd := command.Cmd
+	if dir := command.proxyDir; dir != "" {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return nil, nil, false, fmt.Errorf("create sandbox proxy directory: %w", err)
+		}
+		defer os.RemoveAll(dir)
+		stop, err := startProxy(ctx, filepath.Join(dir, "socket"))
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("start sandbox proxy: %w", err)
+		}
+		defer stop()
 	}
 	capture := newCapture(maxBytes)
 	cmd.Stdout, cmd.Stderr = capture.writer(&capture.stdout), capture.writer(&capture.stderr)
@@ -362,3 +440,20 @@ func (w captureWriter) Write(p []byte) (int, error) {
 	c.truncated = c.truncated || n < len(p)
 	return len(p), nil
 }
+
+// The relay runs in the private network namespace. Wait for LISTEN on
+// 127.0.0.1:18080 before exec so the first request cannot race startup.
+const proxyRelay = `
+/run/ageage-relay TCP4-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork,max-children=16 UNIX-CONNECT:/run/ageage-proxy.sock &
+relay=$!
+i=0
+while kill -0 "$relay" 2>/dev/null && [ "$i" -lt 100 ]; do
+    while read -r idx addr peer state rest; do
+        if [ "$addr" = 0100007F:46A0 ] && [ "$state" = 0A ]; then exec "$@"; fi
+    done < /proc/net/tcp
+    sleep 0.01
+    i=$((i+1))
+done
+echo 'bwrap: sandbox network relay failed to start, check socat' >&2
+exit 125
+`

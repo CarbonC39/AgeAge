@@ -44,6 +44,7 @@ All non-2xx responses return:
 | `400` | `invalid_argument` | Malformed JSON, unknown fields, invalid cron expr, invalid path, secret policy violation | `false` |
 | `403` | `permission_denied` | Peer UID mismatch or forbidden operation | `false` |
 | `404` | `not_found` | Unknown cron job ID or credential name | `false` |
+| `405` | `invalid_argument` | Unsupported HTTP method for endpoint | `false` |
 | `409` | `conflict` | Reload already in progress, GC already running, duplicate job name, active run conflict | `true` |
 | `412` | `precondition_failed` | `config.toml` validation failed during reload; active snapshot retained | `false` |
 | `429` | `busy` | Concurrency cap reached for `/v1/run` | `true` |
@@ -168,6 +169,7 @@ Serializes configuration, extension (`SOUL.md`, `AGENT.md`, skills, workflows), 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `dry_run` | boolean | `false` | Validate candidate config/extensions and report diff without committing. |
+| `force` | boolean | `false` | Force reload even when config content appears unchanged. |
 
 - **Timeout**: `30s`.
 - **Responses**:
@@ -196,7 +198,7 @@ Serializes configuration, extension (`SOUL.md`, `AGENT.md`, skills, workflows), 
 - Skills, workflows, `SOUL.md`, `AGENT.md`, and model parameters apply to new runs.
 - Permission tightening and user revocations take effect immediately and invalidate matching pending approvals and `a` session grants.
 - MCP definitions apply to new tool calls after bounded draining of old connections.
-- Changes to Matrix identity, homeserver, data directory, or socket path set `restart_required: true` and list affected keys in `restart_fields`.
+- Changes to Matrix identity (`matrix.homeserver`, `matrix.user_id`, `matrix.access_token`) set `restart_required: true` and list affected keys in `restart_fields`.
 
 ---
 
@@ -217,6 +219,7 @@ Runs safe reference-counted garbage collection on `$DATA/staged/`, removes orpha
 | --- | --- | --- | --- |
 | `dry_run` | boolean | `false` | Compute reclaimable files and bytes without mutating disk or database. |
 | `force_expired_uploads` | boolean | `false` | Reclaim `upload` records past TTL even if disk usage is below quota. |
+| `max_age` | string | `""` | Optional duration override for upload expiration (e.g. `"24h"`). |
 
 - **Timeout**: `60s`.
 - **Responses**:
@@ -266,7 +269,10 @@ Executes a headless one-shot agent task (CLI `ageage run`) through the daemon's 
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `prompt` | string | yes | Non-empty user instruction. |
+| `prompt` | string | conditional | Non-empty user instruction (required unless `workflow` or `workflow_source` is set). |
+| `workflow` / `workflow_source` | string | conditional | Optional installed workflow name or inline Starlark source to execute instead of an agent prompt. |
+| `args` | string | no | Optional string argument passed to `run(input)` when running a workflow. |
+| `room_id` / `thread_id` | string | no | Optional conversation scope metadata. |
 | `session_id` | string | no | Existing CLI session ID to continue; omitted creates a new ephemeral session. |
 | `display_name` | string | no | Optional label for a newly created session. |
 | `timeout_seconds` | integer | no | Per-run wall-clock cap (must be `> 0` and `<=` daemon limit). |
@@ -349,12 +355,11 @@ Lists all cron jobs ordered by `name`.
       "updated_at": "2026-12-18T09:00:05Z",
       "recent_runs": [
         {
-          "id": "jrun_01jf9...",
+          "id": 42,
           "scheduled_at": "2026-12-18T09:00:00Z",
           "started_at": "2026-12-18T09:00:00Z",
           "finished_at": "2026-12-18T09:00:05Z",
           "status": "succeeded",
-          "trigger": "scheduled",
           "summary": "Delivered 4 items.",
           "error": ""
         }
@@ -453,10 +458,9 @@ Triggers an immediate manual execution using the same non-reentrant entry point 
 ```json
 {
   "job_id": "job_01jf8...",
-  "run_id": "jrun_01jfa...",
+  "run_id": 43,
   "status": "running",
-  "scheduled_at": "2026-12-18T11:10:00Z",
-  "trigger": "manual"
+  "scheduled_at": "2026-12-18T11:10:00Z"
 }
 ```
 

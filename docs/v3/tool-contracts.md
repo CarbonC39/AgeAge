@@ -31,16 +31,19 @@ All tool failures return a structured error envelope (never unstructured panics 
 
 | `category` | Typical Cause | `retryable` |
 | --- | --- | --- |
-| `invalid_argument` | Malformed JSON, unknown field, invalid regex, bad line range, missing file extension | `false` |
-| `permission_denied` | Outside `ro`/`rw` mount, blocked `.git`/config/DB path, user denied approval, `allow_ask=false` | `false` |
-| `not_found` | File, attachment ref, cron job, or pack does not exist | `false` |
+| `invalid_args` | Malformed JSON, unknown field, invalid regex, bad line range, missing file extension | `false` |
+| `permission_denied` | Outside `ro`/`rw` mount, blocked `.git`/config/DB path, unauthorized credential scope | `false` |
+| `approval_denied` | Approver denied or revoked approval, or unattended run encountered `ask` | `false` |
+| `approval_timeout` | Approval card timed out before resolution | `true` |
+| `not_found` | File, attachment ref, cron job, `file_edit` match, or pack does not exist | `false` |
 | `conflict` | External concurrent modification (`last_read_mtime` mismatch), non-unique `file_edit` match, cron job already running | `true` |
 | `sandbox_error` | `bwrap` missing/failed (fail-closed) or required CLI (`rg`/`fd`) missing | `false` |
 | `timeout` | Command, HTTP fetch, upload, or MCP call exceeded deadline | `true` |
 | `rate_limited` | Upstream HTTP 429 or Matrix rate limit | `true` |
 | `limit_exceeded` | Upload exceeds `m.upload.size`, `MEMORY.md` > 6 KB, `context_md` > 2,000 chars, `max_open_packs` reached, vision limit exceeded | `false` |
-| `network_error` | DNS/TCP/TLS failure or blocked by `network_policy` (private/loopback/link-local IP) | `true` (except policy block) |
+| `network_blocked` | Blocked by `netpolicy` (private/loopback/link-local/special-use IP or disallowed domain) | `false` |
 | `upstream_error` | Upstream HTTP 5xx, MCP server error, or converter exit non-zero | `true` |
+| `internal` | Unexpected runtime or storage error | `false` |
 
 ## Output Truncation Budgets
 
@@ -82,7 +85,7 @@ All `fs` tools use Go `os.OpenRoot` scoped to configured `ro`/`rw` roots, reject
     "start_line": { "type": "integer", "minimum": 1, "default": 1 },
     "line_count": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
     "start_byte": { "type": "integer", "minimum": 0, "default": 0 },
-    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 20480, "default": 18432 }
+    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 20480, "default": 20480 }
   }
 }
 ```
@@ -122,6 +125,11 @@ All `fs` tools use Go `os.OpenRoot` scoped to configured `ro`/`rw` roots, reject
 }
 ```
 
+### `file_delete`
+- **Risk**: `high` · **Idempotent**: `false`
+- **Behavior**: Deletes a regular file within `sandbox.rw` (requires approval unless allowed by `[[permissions]]`; `a` disabled) and clears its `last_read_mtime` entry.
+- **JSON Schema**: `required: ["path"]`, `properties: { "path": { "type": "string" } }`.
+
 ### `grep`
 - **Risk**: `read` · **Idempotent**: `true`
 - **Behavior**: Executes host `rg` inside read-only, `--unshare-net` `bwrap` sandbox with hardcoded `--` and `--glob '!.git/**'`. Never forwards arbitrary flags; forbids `--pre`, `--hidden`, and `--no-ignore`. Fails explicitly if `rg` is missing. Output capped at `<= 8 KB` with staged overflow ref.
@@ -132,12 +140,11 @@ All `fs` tools use Go `os.OpenRoot` scoped to configured `ro`/`rw` roots, reject
   "additionalProperties": false,
   "required": ["pattern"],
   "properties": {
-    "pattern": { "type": "string", "minLength": 1, "description": "Regular expression pattern (or literal when fixed_strings is true)." },
+    "pattern": { "type": "string", "minLength": 1, "description": "Regular expression pattern." },
     "path": { "type": "string", "default": ".", "description": "Directory or file within allowed mounts." },
-    "glob": { "type": "string", "description": "Optional filename filter glob (e.g. '*.go')." },
-    "fixed_strings": { "type": "boolean", "default": false },
-    "case_insensitive": { "type": "boolean", "default": false },
-    "max_matches": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+    "include": { "type": "string", "description": "Positive filename glob filter (e.g. '*.go')." },
+    "case_sensitive": { "type": "boolean", "default": true },
+    "context_lines": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0 }
   }
 }
 ```
@@ -189,7 +196,7 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 
 ### `web_fetch`
 - **Risk**: `network_read` · **Idempotent**: `true`
-- **Behavior**: Dispatches by `Content-Type`: HTML passes through `go-readability/v2` -> `html-to-markdown/v2`; text/JSON/XML returned as text; binary responses are staged to `staged/` and returned as `attachment:att-...` metadata. Inline body strictly capped at `<= 8 KB` (2 KB head + ~5.5 KB tail + ref). Response metadata includes `final_url`, `status_code`, `content_type`, and block diagnostics (e.g. HTTP 403/429 or challenge page detected).
+- **Behavior**: Dispatches by `Content-Type`: HTML passes through `go-readability/v2` -> `html-to-markdown/v2` (falling back to direct `html-to-markdown/v2` for non-article HTML); text/JSON/XML returned as text; binary responses are staged to `staged/` and returned as `attachment:att-...` metadata. Inline body strictly capped at `<= 8 KB` (2 KB head + ~5.5 KB tail + ref). Response metadata includes `final_url`, `status_code`, `content_type`, and block diagnostics.
 - **JSON Schema**:
 ```json
 {
@@ -198,7 +205,6 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
   "required": ["url"],
   "properties": {
     "url": { "type": "string", "format": "uri" },
-    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 8192, "default": 8192 },
     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 60, "default": 20 }
   }
 }
@@ -206,7 +212,7 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 
 ### `web_search`
 - **Risk**: `network_read` · **Idempotent**: `true`
-- **Behavior**: Executes configured web search provider using scoped credential injection (e.g. Brave Search API without manual `Accept-Encoding: gzip` breakage).
+- **Behavior**: Executes configured web search provider (`brave`, `tavily`, `searxng`, `duckduckgo`) with optional scoped credential injection via `api_key: "{{cred:<name>}}"`.
 - **JSON Schema**:
 ```json
 {
@@ -215,7 +221,9 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
   "required": ["query"],
   "properties": {
     "query": { "type": "string", "minLength": 1 },
-    "count": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 }
+    "count": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+    "max_results": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+    "api_key": { "type": "string", "description": "Optional credential placeholder {{cred:name}}." }
   }
 }
 ```
@@ -255,11 +263,16 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
   "required": ["target", "mode", "content"],
   "properties": {
     "target": { "type": "string", "enum": ["memory", "context"] },
-    "mode": { "type": "string", "enum": ["append", "replace"] },
+    "mode": { "type": "string", "enum": ["append", "edit", "replace"] },
+    "search": { "type": "string", "description": "Required exact match when mode is edit." },
     "content": { "type": "string" }
   }
 }
 ```
+
+### `chat_history`
+- **Risk**: `read` · **Idempotent**: `true`
+- **Behavior**: Queries local `room_log` for the current room/thread strictly after `cleared_after_ingest_seq`. Optional fields: `query`, `sender`, `limit`.
 
 ### `memory_read` (Optional — exposed only when `memory.preload = false`)
 - **Risk**: `read` · **Idempotent**: `true`
@@ -280,7 +293,7 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 
 ### `open_pack`
 - **Risk**: `read` · **Idempotent**: `true`
-- **Behavior**: Opens an on-demand tool pack, skill, or MCP server by exact name. Never expands authorization.
+- **Behavior**: Opens an on-demand tool pack, skill, workflow, or MCP server by exact name. Never expands authorization.
   - **Skill**: returns `.md` content inside the tool result (exempt from Stage 1 prune for the current turn), does **not** alter `tools[]`, and auto-mounts declared `requires`.
   - **Tool pack / MCP**: mounts pack tools in the session subject to `max_open_packs`; lazy-connects MCP servers on first open.
   - Unknown name returns `not_found` with closest candidate suggestions.
@@ -431,3 +444,20 @@ Cron tools are recursively denied inside cron-initiated runs (`permission_denied
   }
 }
 ```
+
+---
+
+## Pack: `workflow` (On-demand default)
+
+- **`workflow_list`** (`read`, idempotent): Lists installed workflows from `$DATA/ext/workflows/*.star`.
+- **`workflow_check`** (`read`, idempotent): Statically validates a workflow (`name` or `source`) for forbidden Starlark syntax, top-level `def run`, and known tools.
+- **`workflow_run`** (`control`, non-idempotent): Executes an installed workflow by `name` with optional `input` string.
+
+---
+
+## Pack: `browser` (On-demand default)
+
+- **`browser_navigate`** (`network_read`, idempotent): Opens an HTTP/HTTPS `url` in headless Chromium over local CDP enforced by `netpolicy`.
+- **`browser_action`** (`high`, non-idempotent, `a` disabled): Performs `click`, `type`, `scroll`, or `wait` on the current page (`action`, optional `selector`/`value`).
+- **`browser_content`** (`read`, idempotent): Extracts page or element HTML converted to Markdown (optional `selector`).
+- **`browser_screenshot`** (`read`, idempotent): Captures PNG screenshot (optional `full_page`) subject to `multimodal.vision` limits.

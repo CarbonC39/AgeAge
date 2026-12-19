@@ -30,7 +30,7 @@ COMMIT
   ▼
 [Memory Dispatch — ONLY when is_initial_sync == false AND event is live timeline]
   - Initial sync (next_batch was empty before request): NEVER triggers runs, approvals, or commands.
-  - Backfill (/messages history fetches): writes room_log only; NEVER triggers runs, approvals, or commands.
+  - Local history queries (`chat_history`): read `room_log` only; NEVER trigger runs, approvals, or commands.
   - Redacted or bot-authored events (sender == bot user_id): NEVER trigger.
 ```
 
@@ -47,7 +47,7 @@ COMMIT
 
 ## 2. Room & Event Admission
 
-1. **Auto-join**: Disabled by default. Only rooms explicitly listed in `matrix.rooms` are processed.
+1. **Auto-join**: Disabled by default (`matrix.auto_join = false`). When enabled, room invites from `admin_users` are accepted.
 2. **Encryption blocking (E2EE)**:
    - On encountering an `m.room.encryption` state event (either in `/sync` state or timeline), mark `room.encrypted = true` in memory and persist it.
    - Immediately stop all agent triggers, command handling, attachment downloads, and outbound business replies in that room.
@@ -86,7 +86,7 @@ Key invariants:
 - Empty `trigger_users` denies **all** triggers by default (fail-closed).
 - `observe_users` cannot trigger, approve, run `!` commands, or cause media downloads.
 - `approver_users` may approve even if not in `trigger_users`, and `trigger_users` cannot approve unless also in `approver_users`.
-- `room_log.trust_role` records the sender's role at ingest time (`admin | approver | trigger | observe | unknown`). Context injected into the LLM always marks `room_log` entries as `<room_context trust="untrusted">`.
+- `room_log.trust_role` records the sender's role at ingest time (`bot | admin | trigger | observed`). Context injected into the LLM always marks `room_log` entries as `<room_context trust="untrusted">`.
 
 ---
 
@@ -131,7 +131,7 @@ An approval object is bound to all 8 fields:
 1. **Sender check**: `sender_id` MUST be in current `approver_users` (checked live, not from ingest cache).
 2. **Scope check**: `room_id` and `thread_id` must match the approval card.
 3. **Explicit reply**: If the user uses `m.in_reply_to` targeting the approval card's `event_id` (or includes `#<request_id>`), match that specific request.
-4. **Bare reply (`y` / `a` / `n`)**: Accepted **only** when the same `(approver_id, room_id, thread_id)` has **exactly one** pending approval request. If multiple pending approvals exist, ignore the bare reply and respond with a brief prompt instructing the approver to reply directly to the specific card.
+4. **Bare reply (`y` / `a` / `n`)**: Accepted **only** when the target `(room_id, thread_id, session_id)` has **exactly one** pending approval request. If multiple pending approvals exist, respond with a brief prompt instructing the approver to reply directly to the specific card or quote `#<ID>`.
 5. **Atomic single-use consumption**: Transition `pending -> resolved` once via compare-and-swap. Duplicate replies are rejected/ignored.
 6. **Pre-execution re-check**: Before executing the approved tool call, re-evaluate current `policy_version`, `args_hash`, and permission boundaries. If policy changed or `args_hash` differs, revoke the approval and fail closed.
 7. **Session grant (`a`)**:
@@ -163,7 +163,7 @@ Each active session owns a lightweight run slot with states:
 | `running` | Normal trigger message | Queue or inject as steering input via `RunHandle` depending on mode; never spawn a second concurrent run in the same session |
 | `running` / `waiting_*` | `!stop` or `!session abort` | Transition to `cancelling`, revoke approvals/ask, cancel `ctx`, wait boundedly, return to `idle` |
 | `running` / `waiting_*` | `!clear` | Refused while busy (or user must `!stop` first) to prevent racing session state; when `idle`, clears `messages`, removes `message_files` links (marks unreferenced `tool_output` & `upload` as `deleting`), clears `opened_packs_json`, and advances `cleared_after_ingest_seq` to current max `room_log.ingest_seq` |
-| `idle` | `!clear` | Advance `cleared_after_ingest_seq`; remote backfill (`chat_history`) MUST clamp results to `ingest_seq > cleared_after_ingest_seq` so cleared history is never re-injected |
+| `idle` | `!clear` | Advance `cleared_after_ingest_seq`; `chat_history` queries clamp results to `ingest_seq > cleared_after_ingest_seq` so cleared history is never re-injected |
 | `waiting_approval` | Matching `y` / `a` / `n` from approver | Resolve approval atomically, re-verify policy, resume `running` |
 | `waiting_approval` | Non-approver `y` / `n` | Ignored (logged as unauthorized approval attempt) |
 | `waiting_ask` | Authorized reply in same scope | Route to `ask_user` coalescing queue, resume `running` |

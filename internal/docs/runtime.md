@@ -2,12 +2,12 @@
 
 ## Default Tool Surface
 Always-on tools stay minimal to keep schema overhead low and prompt cache hit rate high:
-- `fs`: `file_read`, `file_write`, `file_edit`, `grep`, `glob`
+- `fs`: `file_read`, `file_write`, `file_edit`, `file_delete`, `grep`, `glob`
 - `bash`: sandboxed shell (`cwd`, `timeout_seconds`, 8 KB inline cap)
 - `web`: `web_fetch` (8 KB cap, Content-Type dispatch), `web_search`
 - `send_file`: send a local file or session `attachment:att-...` to the current room/thread
-- `memory`: `memory_write` (plus `memory_read` only when `memory.preload = false`)
-- `open_pack(name)`: load an on-demand tool pack, skill, or MCP server by exact name
+- `memory`: `memory_write`, `chat_history` (plus `memory_read` only when `memory.preload = false`)
+- `open_pack(name)`: load an on-demand tool pack, skill, workflow, or MCP server by exact name
 
 ## Packs & Skills (`open_pack`)
 - Call `open_pack(name)` before using on-demand packs (`interact`, `cron`, `workflow`, `delegate`, `browser`) or MCP servers.
@@ -17,10 +17,10 @@ Always-on tools stay minimal to keep schema overhead low and prompt cache hit ra
 
 ## Permissions & Approvals
 - Every call passes: hard boundary -> parent/child intersection -> normalization -> risk class -> `[[permissions]]` -> approval -> scoped credential injection -> redaction.
-- `.git/**`, `$CONFIG` (except an explicitly granted single `$CONFIG/config.toml`), `master.key`, `credentials.toml`, `ageage.db`, and `daemon.sock` are blocked from ordinary tools.
+- `.git/**`, `$CONFIG` (except an explicitly granted single `$CONFIG/config.toml`), `$DATA/MEMORY.md`, `master.key`, `credentials.toml`, `ageage.db`, `instance.lock`, and `daemon.sock` are blocked from ordinary tools.
 - When a call requires approval, an independent Matrix card (e.g. `#7F2`) is sent to `approver_users`.
-  - Reply `y` (allow once), `a` (allow scope for session, omitted for high-risk/cross-domain actions), or `n` (deny).
-  - Bare `y`/`a`/`n` works only when exactly one request is pending for that approver in that room/thread; otherwise reply directly to the card.
+  - Reply `y` (allow once), `a` (allow scope for session, omitted for high-risk/untrusted-MCP/cross-domain actions), or `n` (deny).
+  - Bare `y`/`a`/`n` works only when exactly one request is pending in that room/thread/session; otherwise reply directly to the card or include `#<ID>`.
 - Credentials are never auto-injected into `bash`.
 
 ## Attachments & Outbound Files
@@ -37,5 +37,5 @@ Always-on tools stay minimal to keep schema overhead low and prompt cache hit ra
 ## Reloading Changes (`!reload`)
 - After editing `$DATA/ext/SOUL.md`, `AGENT.md`, `skills/*.md`, `workflows/*.star`, or `$CONFIG/config.toml`, an admin must run `!reload` (or `ageage reload` / `SIGHUP`).
 - Failed reloads discard the candidate snapshot and keep the active configuration running.
-- Identity, homeserver, data directory, and socket changes require a daemon restart.
-- Matrix commands use `!` only (`!help`, `!stop`, `!sessions`, `!clear`, `!summarize`, `!undo`, `!retry`, `!cred list`, `!status`, `!reload`).
+- Matrix identity (`homeserver`, `user_id`, `access_token`) changes require a daemon restart.
+- Matrix commands use `!` only (`!help`, `!stop`, `!session [list|new|switch|remove|abort]`, `!sessions`, `!clear`, `!summarize`, `!undo`, `!retry`, `!cred list`, `!status`, `!reload`, `!<skill>`, `!<workflow>`, `!!<text>`).

@@ -3,12 +3,12 @@
 Workflows live in `$DATA/ext/workflows/<name>.star` and run deterministically inside a bounded Starlark interpreter. Validate with `ageage workflow check <file>` before running.
 
 ## Host Primitives
-- `tool(name, **kwargs)`: invoke any authorized tool through `ToolDispatcher`. Inherits the caller's permissions and hard boundaries.
+- `tool(name, **kwargs)`: invoke any authorized tool through `ToolDispatcher`. Returns a string and inherits the caller's permissions and hard boundaries.
 - `llm(prompt, tier="base", json=False)`: single-shot completion. When `json=True`, returns parsed JSON data.
 - `notify(text)`: send a concise status or delivery message to the current room/thread (or stdout in CLI mode).
-- `pmap(fn, items, max_workers=4)`: bounded parallel map. Each worker runs in an independent Starlark thread with frozen inputs, no nested `pmap`, and shared parent run budgets.
+- `pmap(items, fn, concurrency=4)`: bounded parallel map. Each worker runs in an independent Starlark thread with frozen inputs, no nested `pmap`, and shared parent run budgets.
 - `attempt(fn, *args, **kwargs)`: call `fn` and capture failure, returning `struct(ok=bool, value=..., error=str_or_None)`.
-- `retry(fn, attempts=3, backoff_ms=500, idempotent=True)`: retry transient failures only for idempotent operations.
+- `retry(fn, times=3, backoff=2.0, allow_non_idempotent=False)`: retry transient failures only for idempotent operations.
 - `json`: preloaded module (`json.encode(x)`, `json.decode(s)`).
 
 ## Forbidden Syntax
@@ -24,18 +24,18 @@ Execution is capped by `SetMaxExecutionSteps` and propagates `ctx` cancellation.
 ## Fallback Example
 ```python
 def fetch_page(url):
-    return tool("web_fetch", url=url, max_bytes=4096)
+    return tool("web_fetch", url=url)
 
-def run(args):
-    urls = args.get("urls", [])
+def run(input):
+    urls = input.split()
     results = []
     for url in urls:
-        res = attempt(retry, lambda: fetch_page(url), attempts=2, idempotent=True)
+        res = attempt(retry, fetch_page, url, times=2)
         if not res.ok:
             results.append({"url": url, "error": res.error})
             continue
         summary = llm(
-            "Return JSON {\"url\": str, \"takeaway\": str} for:\n" + res.value["body"],
+            "Return JSON {\"url\": str, \"takeaway\": str} for:\n" + res.value,
             tier="base",
             json=True,
         )

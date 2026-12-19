@@ -8,23 +8,27 @@ Each instance reads a single strict TOML file at:
 
 Unknown keys are rejected at load time via `toml.MetaData.Undecoded()`. Run `ageage config check --instance <name>` to validate environment variables, mount paths, required host binaries (`bwrap`, `rg`, `fd`/`fdfind`), name collisions across skills/workflows/commands, and a live `bwrap` smoke test.
 
-Online reloads (`!reload`, `ageage reload`, or `SIGHUP`) validate the candidate snapshot first; if validation fails, the previous snapshot keeps running untouched. Changes to Matrix identity, data directory, or socket paths require a daemon restart.
+Online reloads (`!reload`, `ageage reload`, or `SIGHUP`) validate the candidate snapshot first; if validation fails, the previous snapshot keeps running untouched. Changes to Matrix identity (`homeserver`, `user_id`, `access_token`) require a daemon restart.
 
 ## Path Expansion
 
 - `~` expands to the current user's home directory.
 - `$DATA` expands to `~/.local/share/ageage/<instance>`.
-- `$CONFIG` (`~/.config/ageage/<instance>`) is never mountable as a whole directory. `master.key`, `credentials.toml`, `ageage.db`, `daemon.sock`, and `.git/` subtrees are permanently excluded from ordinary file tools.
+- `$CONFIG` (`~/.config/ageage/<instance>`) is never mountable as a whole directory (an explicit single-file `$CONFIG/config.toml` entry is allowed). `master.key`, `credentials.toml`, `ageage.db` (`-wal`/`-shm`/`-journal`), `staged/`, `$DATA/MEMORY.md`, `instance.lock`, `daemon.sock`, and `.git/` subtrees are excluded from ordinary file tools.
 
 ## `[llm]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | string | required | `"openai"` or `"gemini"`. |
+| `provider` | string | `"openai"` | `"openai"` or `"gemini"`. |
 | `base_url` | string | required | Provider API base URL. |
 | `api_key` | string | required | Secret reference, e.g. `"env:AGEAGE_API_KEY"`. |
 | `model` | string | required | Default model name. |
 | `context_window` | int | required | Total model context window in tokens. |
+| `temperature` | float | `0` | Optional sampling temperature. |
+| `max_tokens` | int | `0` | Optional max completion tokens per request. |
+| `summary_model` | string | `model` | Optional model used for Stage 2 compaction. |
+| `[llm.tiers.<name>]` | table | `{}` | Optional named model overrides (`provider`, `base_url`, `api_key`, `model`, `context_window`, `temperature`, `max_tokens`) used by workflows. |
 
 ## `[matrix]`
 
@@ -33,38 +37,41 @@ Online reloads (`!reload`, `ageage reload`, or `SIGHUP`) validate the candidate 
 | `homeserver` | string | required | Matrix homeserver URL (no E2EE). |
 | `user_id` | string | required | Bot Matrix user ID, e.g. `"@bot:example.org"`. |
 | `access_token` | string | required | Secret reference, e.g. `"env:MATRIX_TOKEN"`. |
-| `rooms` | string[] | required | Allowed room IDs (`"!room:server"`). Auto-join is disabled. |
+| `rooms` | string[] | required | Allowed room IDs (`"!room:server"`). |
 | `admin_users` | string[] | required | Users allowed to run `!reload` and admin operations. |
 | `approver_users` | string[] | `admin_users` | Users allowed to approve interactive `ask` requests (`y`/`n`/`a`). |
 | `trigger_users` | string[] | `[]` | Users allowed to trigger runs. An empty list denies all triggers. |
 | `observe_users` | string[] | `[]` | Users whose messages are recorded in `room_log` for ambient context without triggering runs or commands. |
+| `auto_join` | bool | `false` | Accept room invites from `admin_users`. Disabled by default. |
 | `progress_card` | string | `"details"` | `"details"` (collapsible `<details><summary>`), `"minimal"` (single-line status), or `"off"`. |
 
 ## `[tools]`
 
-Declarative Nix-style tool pack lists.
+Declarative tool pack lists (`ageage init --minimal` populates the standard starter sets).
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `always` | string[] | `["fs", "bash", "web", "send_file", "memory"]` | Packs always mounted in `tools[]`. `open_pack` is always available. |
-| `on_demand` | string[] | `["interact", "cron", "workflow", "delegate", "browser"]` | Packs loaded into a session via `open_pack(name)`. |
+| `always` | string[] | `[]` | Packs always mounted in `tools[]` (e.g. `["fs", "bash", "web", "send_file", "memory"]`). `open_pack` is always available. |
+| `on_demand` | string[] | `[]` | Packs loaded into a session via `open_pack(name)` (e.g. `["interact", "cron", "workflow", "delegate", "browser"]`). |
+| `max_open_packs` | int | `2` | Maximum concurrently open on-demand/MCP packs per session. |
 
 ## `[sandbox]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `backend` | string | `"bwrap"` | `"bwrap"` (fail-closed) or `"none"` (explicit opt-out with `Setpgid` process-group kill). |
+| `backend` | string | `"bwrap"` | `"bwrap"` (fail-closed) or `"none"` (explicit opt-out with `Setpgid` process-group kill; requires `network = "allow"`). |
 | `rw` | string[] | `[]` | Directories mounted read-write into the sandbox and writable by `fs` tools. |
 | `ro` | string[] | `[]` | Directories mounted read-only into the sandbox and readable by `fs` tools. |
-| `network` | string | `"deny"` | `"deny"` or `"allow"`. Applies to `bash` only; HTTP tools always enforce `network_policy` (blocking private, loopback, link-local, `0.0.0.0/8`, `240.0.0.0/4`, and `64:ff9b::/96`). |
+| `network` | string | `"deny"` | `"deny"` or `"allow"`. Applies to `bash` only; HTTP tools always enforce `netpolicy` (blocking private, loopback, link-local, and special-use IPv4/IPv6 ranges). |
 | `system_ro` | string[] | `[]` | Extra read-only system paths appended after auto-detected host paths. |
 
 ### `bwrap` FHS and NixOS Behavior
 
 - `--tmpfs $HOME` and `--tmpfs /tmp` are always mounted **before** any sub-path `--bind` or `--ro-bind` so user mounts are never shadowed.
-- Host executable and library paths are auto-detected for both standard FHS layouts (`/usr`, `/lib*`, `/bin`, `/etc/ssl`, `/etc/resolv.conf`) and NixOS (`/nix/store`, `/run/current-system/sw`, `/etc/static`, `~/.nix-profile/bin`).
+- Top-level `.git` directories inside writable mounts are masked with a read-only empty tmpfs.
+- Host executable and library paths are auto-detected for FHS (`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc/ssl`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/resolv.conf`) and NixOS (`/nix/store`, `/run/current-system/sw`, `/etc/static`, `~/.nix-profile`).
 - `grep` (`rg`), `glob` (`fd`/`fdfind`), and document converters run read-only with `--unshare-net`.
-- All subprocesses run with `--unshare-pid --die-with-parent` and a strict environment allowlist (never `os.Environ()`).
+- All subprocesses run with `--unshare-pid --unshare-ipc --unshare-uts --new-session --die-with-parent` and a strict environment allowlist (never `os.Environ()`).
 
 ## `[[permissions]]`
 
@@ -80,25 +87,40 @@ match  = { tool = "bash" }
 action = "ask"
 ```
 
-- `match`: object matching `tool` (glob) and optional scoped fields such as `path` (`doublestar/v4` glob).
+- `match`: optional fields `tool` (glob), `risk` (`"low" | "medium" | "high"`), `read_only` (bool), `path` (`doublestar/v4` glob), `command` (wildcard glob across `/`).
 - `action`: `"allow"`, `"ask"`, or `"deny"`.
-- Built-in read-only tools default to `allow` inside configured mounts. External MCP tools default to `ask` unless `trusted = true` is set on the server.
+- Built-in read-only tools and `memory_write` default to `allow` inside hard boundaries. External MCP tools default to `ask` unless `trusted = true` is set on the server.
 - `open_pack` never expands authorization.
 
 ## `[memory]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `preload` | bool | `true` | When `true`, embeds `$DATA/MEMORY.md` verbatim in the session-start `messages[0]` prefix. Mid-session edits never rewrite `messages[0]`. When `false`, exposes `memory_read` for on-demand reads. |
+| `preload` | bool | `true` | Embeds `$DATA/MEMORY.md` in the session-start `messages[0]` prefix. When `false`, exposes `memory_read` for on-demand reads. |
+| `max_bytes` | int | `6144` | Hard byte cap for `$DATA/MEMORY.md` (max 6144). |
+| `context_max_chars` | int | `2000` | Hard character cap for session `context_md` (max 2000). |
 
-Hard size caps are always enforced: `$DATA/MEMORY.md` <= 6 KB, session `context_md` <= 2,000 characters.
+## `[storage]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `staged_max_bytes` | int64 | `536870912` | Byte quota for `$DATA/staged/` (512 MiB). |
+| `staged_ttl_days` | int | `30` | Expiration window for staged uploads. |
+| `room_log_max_per_room` | int | `10000` | Maximum `room_log` rows retained per Matrix room. |
+
+## `[web_search]` & `[web_fetch]`
+
+- `[web_search]`: `backend` (`"brave" | "tavily" | "searxng" | "duckduckgo"`), `base_url` / `searxng_url`, `api_key` / `brave_api_key` / `tavily_api_key`, `max_results`, `allowed_domains`, `blocked_domains`, `timeout_sec`.
+- `[web_fetch]`: `allowed_domains`, `timeout_sec`, `max_bytes`, `max_characters`.
 
 ## `[multimodal]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `vision` | table | defaults | Centralized limits on images per turn, single image size, and total decoded bytes across `file_read`, `browser_screenshot`, and MCP `ImageContent`. |
-| `converters` | map | `{}` | Optional document-to-text/image converter commands executed inside a read-only, network-isolated `bwrap` sandbox with a temporary writable output directory. |
+| `vision` | bool | `false` | Enables image inspection across `file_read`, `browser_screenshot`, and MCP `ImageContent` under runtime vision guard limits. |
+| `max_attachment_bytes` | int64 | `10485760` | Maximum single attachment size (10 MiB). |
+| `max_turn_attachment_bytes` | int64 | `41943040` | Maximum combined decoded attachment bytes per turn (40 MiB). |
+| `[multimodal.converters.<name>]` | table | `{}` | Converter command (`extensions`, `command`, `args`, `timeout_sec`) run inside read-only, network-isolated `bwrap` with a temp output dir. |
 
 ## `[mcp]` (Optional)
 
@@ -106,29 +128,38 @@ Lazy-connected MCP servers loaded on first `open_pack(name)` and exposed under `
 
 ```toml
 [mcp.servers.example]
-command = "my-mcp-server"
-args    = []
-trusted = false   # default: false (all tools require approval unless trusted = true)
+command     = "my-mcp-server"
+args        = []
+env         = { API_TOKEN = "cred:example_token" }
+trusted     = false   # default: false (all tools require approval unless trusted = true)
+timeout_sec = 30
 ```
 
 ## `[browser]` (Optional)
 
-Controls headless Chrome/Chromium automation via `go-rod/rod` over local CDP. Each session uses an isolated temporary profile, reuses `network_policy`, and shuts down automatically when idle.
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `binary` | string | `""` | Optional Chrome/Chromium executable path. |
+| `headless` | bool | `true` | Run Chromium headless over local CDP. |
+| `timeout_sec` | int | `30` | Per-action timeout in seconds. |
+| `idle_timeout_sec` | int | `300` | Idle shutdown TTL in seconds. |
+| `allowed_domains` | string[] | `[]` | Optional domain allowlist enforced on top of `netpolicy`. |
 
 ## `[cron]` (Optional)
 
-Configures the built-in scheduler (`robfig/cron/v3` 5-field expressions plus one-shot `at` / `after` persisted as absolute `next_run_at`).
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `catch_up` | bool | `false` | When `true`, replays at most one missed due occurrence on startup. |
+| `timeout_sec` | int | `300` | Execution timeout per scheduled run. |
+| `max_output` | int | `4096` | Max bytes recorded in run summary. |
 
-- Missed runs replay at most once (latest due occurrence).
-- Unattended cron runs deny interactive `ask` approvals and emit a notification instead.
-- Cron-initiated runs are recursively denied from modifying or triggering cron jobs.
+Unattended cron runs auto-deny `ask` rules and cannot recursively modify or trigger cron jobs.
 
 ## `[limits]`
 
-Guardrails enforced across the main loop, tool dispatcher, sub-agents, and storage:
-
-- Per-run max iterations, total tokens, wall-clock duration, and identical-error loop cutoff.
-- Sub-agent maximum delegation depth.
-- Output truncation budgets: `file_read` 16–20 KB contiguous; `bash` / `web_fetch` / `grep` <= 8 KB inline with streaming archival to `$DATA/staged/`.
-- `room_log` retention per room (default `10000` rows).
-- Context compaction trigger at `context_window * 0.72` (Stage 1 prune first, Stage 2 4-slot summary only if still over threshold).
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_iterations` | int | `25` | Max LLM loop iterations per run. |
+| `max_run_tokens` | int | `0` | Optional total token cap per run (`0` = default runtime cap). |
+| `run_timeout_sec` | int | `300` | Max wall-clock seconds per run. |
+| `max_delegate_depth` | int | `2` | Maximum sub-agent delegation nesting depth. |

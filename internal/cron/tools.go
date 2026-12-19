@@ -101,13 +101,11 @@ func (t cronTool) Execute(ctx context.Context, raw json.RawMessage) (policy.Tool
 		}
 		return result(visible)
 	case "cron_upsert":
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		var args UpsertRequest
 		if err := decode(raw, &args); err != nil {
 			return policy.ToolResult{}, err
 		}
-		job, _, err := s.upsert(ctx, scope, args)
+		job, _, err := s.Upsert(ctx, scope, args)
 		if err != nil {
 			return policy.ToolResult{}, err
 		}
@@ -117,18 +115,16 @@ func (t cronTool) Execute(ctx context.Context, raw json.RawMessage) (policy.Tool
 		if err != nil {
 			return policy.ToolResult{}, err
 		}
-		s.mu.Lock()
-		job, err := s.visibleJob(ctx, scope, args.ID)
-		if err != nil {
-			s.mu.Unlock()
-			return policy.ToolResult{}, err
-		}
 		if args.Action == "run" {
-			output, err := s.runNowLocked(ctx, job)
+			job, run, err := s.claimManual(ctx, scope, args.ID)
+			if err != nil {
+				return policy.ToolResult{}, err
+			}
+			defer s.release(job.ID)
+			output, err := s.execute(ctx, job, run)
 			return policy.ToolResult{Text: output}, err
 		}
-		defer s.mu.Unlock()
-		updated, err := s.manage(ctx, job, args.Action)
+		updated, err := s.manage(ctx, scope, args.ID, args.Action)
 		if err != nil {
 			return policy.ToolResult{}, err
 		}
@@ -137,18 +133,16 @@ func (t cronTool) Execute(ctx context.Context, raw json.RawMessage) (policy.Tool
 }
 
 func (s *Scheduler) Manage(ctx context.Context, id, action string) (store.Job, error) {
+	return s.manage(ctx, Scope{Admin: true}, id, action)
+}
+
+func (s *Scheduler) manage(ctx context.Context, scope Scope, id, action string) (store.Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	job, err := s.visibleJob(ctx, Scope{Admin: true}, id)
+	job, err := s.visibleJob(ctx, scope, id)
 	if err != nil {
 		return store.Job{}, err
 	}
-	return s.manage(ctx, job, action)
-}
-
-func (s *Scheduler) manage(ctx context.Context, job store.Job, action string) (store.Job, error) {
-	var err error
-
 	if action == "remove" {
 		if s.running[job.ID] {
 			return store.Job{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job is already running."}
@@ -197,10 +191,6 @@ type TargetPayload struct {
 func (s *Scheduler) Upsert(ctx context.Context, scope Scope, args UpsertRequest) (store.Job, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.upsert(ctx, scope, args)
-}
-
-func (s *Scheduler) upsert(ctx context.Context, scope Scope, args UpsertRequest) (store.Job, bool, error) {
 	args.Name = strings.TrimSpace(args.Name)
 	if args.Name == "" {
 		return store.Job{}, false, invalid("A job name is required.")

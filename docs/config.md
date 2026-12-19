@@ -52,6 +52,7 @@ Declarative tool pack lists (`ageage init --minimal` populates the standard star
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `deny_network` | bool | `false` | Block tools classified as network operations and cross-domain sends (including Matrix file uploads). Local file output remains available. This does not disable the Matrix or LLM clients. |
 | `always` | string[] | `[]` | Packs always mounted in `tools[]` (e.g. `["fs", "bash", "web", "send_file", "memory"]`). `open_pack` is always available. |
 | `on_demand` | string[] | `[]` | Packs loaded into a session via `open_pack(name)` (e.g. `["interact", "cron", "workflow", "delegate", "browser"]`). |
 | `max_open_packs` | int | `2` | Maximum concurrently open on-demand/MCP packs per session. |

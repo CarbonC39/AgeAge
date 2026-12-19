@@ -756,6 +756,7 @@ func TestDispatchUsesPathRulesAndScope(t *testing.T) {
 }
 
 func TestConverterSandboxAndCache(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
 	dir, roots := workspace(t)
 	writeFixture(t, dir, "document.pdf", "%PDF-1.7\nfixture", 0600)
 	counter := filepath.Join(dir, "conversion-count")
@@ -784,6 +785,7 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 [ "$network" = yes ]
+case "$input" in /tmp/ageage-convert-*/input.pdf) ;; *) exit 1 ;; esac
 [ "$input" = "$2" ]
 [ "$output/text.txt" = "$3" ]
 [ -f "$input" ]
@@ -792,7 +794,7 @@ printf 'run\n' >> "$4"
 `, 0700)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	converter := NewConverter(ConverterOptions{
-		Sandbox: sandbox.Config{Backend: "bwrap", RW: []string{dir}}, TempDir: t.TempDir(),
+		Sandbox:  sandbox.Config{Backend: "bwrap", RW: []string{dir}},
 		Commands: map[string]ConverterCommand{"pdf": {Command: "convert", Args: []string{"{input}", "{output}", counter}}},
 	})
 	read := NewFileRead(FileReadOptions{Roots: roots, Converter: converter})
@@ -926,4 +928,53 @@ func TestPassiveChallengeScriptDoesNotBlockNormalPage(t *testing.T) {
 	if !challengePage(response, bufio.NewReader(strings.NewReader(html))) {
 		t.Fatal("missing challenge on forbidden response")
 	}
+}
+
+func TestWebSearchCredentialDispatch(t *testing.T) {
+	server := newHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Subscription-Token") != "vault-secret" {
+			t.Error("missing vault token")
+		}
+		fmt.Fprint(w, `{"web":{"results":[{"title":"vault-secret","url":"https://example.org"}]}}`)
+	}))
+	defer server.Close()
+	search := NewWebSearch(WebSearchOptions{Network: testNetwork(t, server), Provider: "brave", Endpoint: "http://public.example/search"})
+	d, err := policy.NewToolDispatcher(policy.Config{
+		PolicyVersion: "test", ParseArgs: func(raw string) (json.RawMessage, error) { return json.RawMessage(raw), nil },
+		Rules:            []policy.Rule{{Tool: "web_search", Action: policy.Allow}},
+		Credentials:      []policy.CredentialRule{{Tool: "web_search", ActionKey: "web_search/search", CanonicalScope: "http://public.example", Field: "credential", Name: "search"}},
+		LookupCredential: func(context.Context, string) (string, error) { return "vault-secret", nil },
+	}, search)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{`{"query":"test","api_key":"literal"}`, `{"query":"test","credential":"literal"}`} {
+		_, err := d.Dispatch(t.Context(), policy.DispatchRequest{Tool: "web_search", Args: raw})
+		requireCategory(t, err, policy.InvalidArgs)
+	}
+	result, err := d.Dispatch(t.Context(), policy.DispatchRequest{Tool: "web_search", Args: `{"query":"test","credential":"{{cred:search}}"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireText(t, result.Text, "[REDACTED]")
+}
+
+func TestLiveConverterDefaultTempDir(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bubblewrap unavailable")
+	}
+	t.Setenv("TMPDIR", "/tmp")
+	cfg := sandbox.Config{Backend: "bwrap", Network: "deny"}
+	if err := sandbox.Probe(t.Context(), cfg); err != nil {
+		if strings.Contains(err.Error(), "check unprivileged user namespaces") {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	dir, roots := workspace(t)
+	writeFixture(t, dir, "document.pdf", "%PDF-1.7\nfixture", 0600)
+	converter := NewConverter(ConverterOptions{Sandbox: cfg, Commands: map[string]ConverterCommand{"pdf": {Command: "cp", Args: []string{"{input}", "{output}"}}}})
+	read := NewFileRead(FileReadOptions{Roots: roots, Converter: converter})
+	result := execute(t, t.Context(), read, map[string]any{"path": "document.pdf"})
+	requireText(t, result.Text, "fixture")
 }

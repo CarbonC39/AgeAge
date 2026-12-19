@@ -532,9 +532,9 @@ func TestWireVaultCredentialsAndMemoryPreload(t *testing.T) {
 		t.Fatal("preload mode must still expose memory_read for live inspection")
 	}
 	search := packs["web"].Tools[0].(policy.ActionClassifier)
-	info, err := search.ClassifyAction(json.RawMessage(`{"query":"test","api_key":"{{cred:search}}"}`))
+	info, err := search.ClassifyAction(json.RawMessage(`{"query":"test","credential":"{{cred:search}}"}`))
 	must(t, err)
-	rule := policy.CredentialRule{Tool: "web_search", ActionKey: "web_search/" + info.ActionKey, CanonicalScope: info.CanonicalScope, Field: "api_key", Name: "search"}
+	rule := policy.CredentialRule{Tool: "web_search", ActionKey: "web_search/" + info.ActionKey, CanonicalScope: info.CanonicalScope, Field: "credential", Name: "search"}
 	if !s.policyCfg.AuthorizeCredential(rule) {
 		t.Fatal("credential was not authorized for its configured search endpoint")
 	}

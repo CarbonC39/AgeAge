@@ -30,6 +30,7 @@ type Config struct {
 	ConfigDir           string
 	ProtectedPaths      []string
 	DenyNetwork         bool
+	CrossDomainSend     func(context.Context, string) bool
 	Rules               []Rule
 	PathFields          map[string][]PathField
 	VirtualRead         func(workDir, path string) bool
@@ -330,6 +331,9 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (res
 		default:
 			info.Summary = info.ActionLabel
 		}
+	}
+	if cfg.CrossDomainSend != nil && cfg.CrossDomainSend(ctx, req.Tool) {
+		info.CrossDomain = true
 	}
 	if cfg.DenyNetwork && (info.Meta.Network || info.CrossDomain) {
 		return ToolResult{}, failure(NetworkBlocked, "The instance blocks network access.")

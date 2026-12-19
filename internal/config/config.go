@@ -64,6 +64,7 @@ type MatrixConfig struct {
 }
 
 type ToolsConfig struct {
+	DenyNetwork  bool     `toml:"deny_network"`
 	Always       []string `toml:"always"`
 	OnDemand     []string `toml:"on_demand"`
 	MaxOpenPacks int      `toml:"max_open_packs"`

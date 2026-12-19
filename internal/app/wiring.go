@@ -97,7 +97,7 @@ func (a *application) wire(s *snapshot, secrets map[string]string) (err error) {
 	}
 	if a.vault != nil {
 		s.policyCfg.AuthorizeCredential = func(rule policy.CredentialRule) bool {
-			if rule.Tool != "web_search" || rule.ActionKey != "web_search/search" || rule.Field != "api_key" {
+			if rule.Tool != "web_search" || rule.ActionKey != "web_search/search" || rule.Field != "credential" {
 				return false
 			}
 			target, err := url.Parse(rule.CanonicalScope)
@@ -297,6 +297,10 @@ func (a *application) wireBoundaries(s *snapshot, secrets map[string]string) (er
 	}
 	s.policyCfg = policy.Config{PolicyVersion: a.policyVersion(s), RO: cfg.Sandbox.RO, RW: cfg.Sandbox.RW,
 		WorkDir: workDir, ConfigDir: a.paths.ConfigDir, ProtectedPaths: protected,
+		DenyNetwork: cfg.Tools.DenyNetwork,
+		CrossDomainSend: func(ctx context.Context, tool string) bool {
+			return tool == "send_file" && runScope(ctx).matrix
+		},
 		ParseArgs: llm.ParseArgs, Scrub: a.secrets.scrub, Approvals: a.approvals,
 		SendApproval: a.sendApproval, VirtualRead: tools.IsVirtualDoc, PathFields: policy.BuiltinPathFields()}
 	for _, rule := range cfg.Permissions {

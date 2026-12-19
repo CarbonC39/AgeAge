@@ -238,7 +238,7 @@ type WebSearchOptions struct {
 }
 
 type webSearchArgs struct {
-	APIKey     string `json:"api_key"`
+	Credential string `json:"credential"`
 	Query      string `json:"query"`
 	MaxResults int    `json:"max_results"`
 	Count      int    `json:"count"`
@@ -262,8 +262,18 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 	client := options.Network.NewHTTPClient(defaultDuration(options.Timeout, 20*time.Second))
 	meta := readMeta("web_search")
 	meta.Network = true
+	properties := schema{
+		"query":       described("Search terms.", nonempty()),
+		"max_results": described("Maximum number of search results.", integer(1, 20)),
+		"count":       described("Number of search results to return.", integer(1, 20)),
+	}
+	vaultClient := *client
+	if options.Provider == "brave" || options.Provider == "tavily" {
+		properties["credential"] = described("Optional vault reference {{cred:name}}. Never supply a secret.", schema{"type": "string", "minLength": 1, "pattern": policy.CredentialPattern})
+		vaultClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	return classifiedTool[webSearchArgs]{tool: tool[webSearchArgs]{meta, "Search the web using the configured provider.",
-		object(schema{"api_key": described("Optional API credential for the configured search provider.", nonempty()), "query": described("Search terms.", nonempty()), "max_results": described("Maximum number of search results.", integer(1, 20)), "count": described("Number of search results to return.", integer(1, 20))}, "query"),
+		object(properties, "query"),
 		func(ctx context.Context, args webSearchArgs) (policy.ToolResult, error) {
 			limit := args.Count
 			if limit == 0 {
@@ -277,13 +287,11 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 				limit = 5
 			}
 			limit = min(limit, maximum)
-			requestOptions := options
-			requestClient := client
-			if args.APIKey != "" {
-				requestOptions.APIKey = args.APIKey
-				noRedirect := *client
-				noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-				requestClient = &noRedirect
+			requestOptions, requestClient := options, client
+			// The dispatcher resolves authorized references after classification.
+			if args.Credential != "" {
+				requestOptions.APIKey = args.Credential
+				requestClient = &vaultClient
 			}
 			request, err := requestOptions.searchRequest(ctx, args.Query, limit)
 			if err != nil {
@@ -334,6 +342,9 @@ func NewWebSearch(options WebSearchOptions) policy.Tool {
 			}
 			return policy.ToolResult{Text: strings.TrimSpace(text.String())}, nil
 		}}, classify: func(args webSearchArgs) (policy.ActionInfo, error) {
+		if args.Credential != "" && !policy.IsCredentialReference(args.Credential) {
+			return policy.ActionInfo{}, fail(policy.InvalidArgs, "Use a vault reference {{cred:name}} for the search credential.")
+		}
 		target := options
 		target.APIKey = "classification"
 		req, err := target.searchRequest(context.Background(), args.Query, 1)

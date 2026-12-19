@@ -16,7 +16,11 @@ type CredentialRule struct {
 	Tool, ActionKey, CanonicalScope, Field, Name string
 }
 
-var credentialRef = regexp.MustCompile(`^\{\{cred:([A-Za-z0-9_.-]+)\}\}$`)
+const CredentialPattern = `^\{\{cred:([A-Za-z0-9_.-]+)\}\}$`
+
+var credentialRef = regexp.MustCompile(CredentialPattern)
+
+func IsCredentialReference(value string) bool { return credentialRef.MatchString(value) }
 
 func containsCredentialReference(value any) bool {
 	switch value := value.(type) {

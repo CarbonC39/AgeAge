@@ -230,28 +230,14 @@ func (s *Scheduler) claim(ctx context.Context, id string, slot int64) (store.Job
 	return s.Store.ClaimJobRun(ctx, id, slot, fmt.Sprintf("%s/%d", id, slot))
 }
 
-func (s *Scheduler) runNowLocked(ctx context.Context, job store.Job) (string, error) {
-	run, err := s.claimManualLocked(ctx, job)
-	if err != nil {
-		return "", err
-	}
-	defer s.release(job.ID)
-	return s.execute(ctx, job, run)
-}
-
 // ClaimManual reserves a job run before returning it to the control plane.
 // The caller must execute the returned function exactly once.
 func (s *Scheduler) ClaimManual(ctx context.Context, id string) (store.JobRun, func(context.Context) (store.JobRun, error), error) {
-	s.mu.Lock()
-	job, found, err := s.Store.GetJob(ctx, id)
-	if err != nil || !found {
-		s.mu.Unlock()
-		if err == nil {
-			err = store.ErrNotFound
-		}
-		return store.JobRun{}, nil, err
+	job, run, err := s.claimManual(ctx, Scope{Admin: true}, id)
+	var envelope policy.ErrorEnvelope
+	if errors.As(err, &envelope) && envelope.Category == policy.NotFound {
+		return store.JobRun{}, nil, store.ErrNotFound
 	}
-	run, err := s.claimManualLocked(ctx, job)
 	if err != nil {
 		return store.JobRun{}, nil, err
 	}
@@ -268,21 +254,25 @@ func (s *Scheduler) ClaimManual(ctx context.Context, id string) (store.JobRun, f
 	}, nil
 }
 
-func (s *Scheduler) claimManualLocked(ctx context.Context, job store.Job) (store.JobRun, error) {
+// Check visibility and reserve the run atomically. Execution happens outside the lock.
+func (s *Scheduler) claimManual(ctx context.Context, scope Scope, id string) (store.Job, store.JobRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job, err := s.visibleJob(ctx, scope, id)
+	if err != nil {
+		return store.Job{}, store.JobRun{}, err
+	}
 	if s.running[job.ID] {
-		s.mu.Unlock()
-		return store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job is already running."}
+		return store.Job{}, store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job is already running."}
 	}
 	if caller, ok := policy.CallerScopeFromContext(ctx); ok && caller.SessionID != "" {
 		sessions, err := s.Store.ListSessions(ctx, job.RoomID, job.ThreadID)
 		if err != nil {
-			s.mu.Unlock()
-			return store.JobRun{}, err
+			return store.Job{}, store.JobRun{}, err
 		}
 		for _, session := range sessions {
 			if session.IsActive && session.ID == caller.SessionID {
-				s.mu.Unlock()
-				return store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job would wait on the current session."}
+				return store.Job{}, store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job would wait on the current session."}
 			}
 		}
 	}
@@ -291,17 +281,14 @@ func (s *Scheduler) claimManualLocked(ctx context.Context, job store.Job) (store
 		slot++
 	}
 	run, claimed, err := s.Store.ClaimJobRun(ctx, job.ID, slot, "manual")
-	if err == nil && claimed {
-		s.markRunning(job.ID)
-	}
-	s.mu.Unlock()
 	if err != nil {
-		return store.JobRun{}, err
+		return store.Job{}, store.JobRun{}, err
 	}
 	if !claimed {
-		return store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job already has a claimed run."}
+		return store.Job{}, store.JobRun{}, policy.ErrorEnvelope{Category: policy.Conflict, Message: "The job already has a claimed run."}
 	}
-	return run, nil
+	s.markRunning(job.ID)
+	return job, run, nil
 }
 
 func (s *Scheduler) execute(ctx context.Context, job store.Job, run store.JobRun) (string, error) {

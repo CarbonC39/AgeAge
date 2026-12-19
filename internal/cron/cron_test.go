@@ -215,3 +215,28 @@ func TestClaimManualReturnsPersistedFailure(t *testing.T) {
 		t.Fatalf("finished=%+v error=%v", finished, err)
 	}
 }
+
+func TestManualRunReservesJobWithoutHoldingLock(t *testing.T) {
+	s := NewScheduler(openStore(t, t.TempDir()), nil, nil)
+	scope := Scope{RoomID: "room", OwnerID: "owner"}
+	ctx := WithScope(t.Context(), scope)
+	job, _, err := s.Upsert(ctx, scope, UpsertRequest{Name: "manual", After: "1h", Task: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Executor = func(context.Context, store.Job) (string, error) {
+		if !s.mu.TryLock() {
+			return "", errors.New("executor called under scheduler lock")
+		}
+		s.mu.Unlock()
+		if _, _, err := s.ClaimManual(ctx, job.ID); err == nil {
+			return "", errors.New("duplicate claim")
+		}
+		return "done", nil
+	}
+	raw, _ := json.Marshal(manageArgs{ID: job.ID, Action: "run"})
+	result, err := s.Tools()[2].Execute(ctx, raw)
+	if err != nil || result.Text != "done" || s.RunningCount() != 0 {
+		t.Fatalf("manual run: %+v %v", result, err)
+	}
+}

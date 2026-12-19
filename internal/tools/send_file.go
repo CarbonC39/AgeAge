@@ -22,11 +22,10 @@ type SendFileRequest struct {
 type SendFileFunc func(context.Context, SendFileRequest) (string, error)
 
 type SendFileOptions struct {
-	Roots       *RootSet
-	Store       *store.Store
-	MaxBytes    int64
-	CrossDomain bool
-	Send        SendFileFunc
+	Roots    *RootSet
+	Store    *store.Store
+	MaxBytes int64
+	Send     SendFileFunc
 }
 
 type sendFileArgs struct {
@@ -67,9 +66,7 @@ func NewSendFile(options SendFileOptions) policy.Tool {
 				return policy.ToolResult{Text: text}, err
 			}},
 		classify: func(args sendFileArgs) (policy.ActionInfo, error) {
-			info, err := classifyPath(meta, options.Roots, "send", args.Path, false, true, "")
-			info.CrossDomain = options.CrossDomain
-			return info, err
+			return classifyPath(meta, options.Roots, "send", args.Path, false, true, "")
 		},
 	}
 }

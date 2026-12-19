@@ -212,7 +212,7 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
 
 ### `web_search`
 - **Risk**: `network_read` · **Idempotent**: `true`
-- **Behavior**: Executes configured web search provider (`brave`, `tavily`, `searxng`, `duckduckgo`) with optional scoped credential injection via `api_key: "{{cred:<name>}}"`.
+- **Behavior**: Executes configured web search provider (`brave`, `tavily`, `searxng`, `duckduckgo`) with optional scoped credential injection for Brave and Tavily via `credential: "{{cred:<name>}}"`. Plaintext keys are rejected. Configured keys remain the default.
 - **JSON Schema**:
 ```json
 {
@@ -223,7 +223,7 @@ Both tools share an `http.Transport` protected by `network_policy`, which blocks
     "query": { "type": "string", "minLength": 1 },
     "count": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
     "max_results": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
-    "api_key": { "type": "string", "description": "Optional credential placeholder {{cred:name}}." }
+    "credential": { "type": "string", "description": "Optional credential placeholder {{cred:name}}." }
   }
 }
 ```

@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -104,4 +105,29 @@ func builtinFixture(t *testing.T) (*application, *snapshot, policy.DispatchReque
 		t.Fatal(err)
 	}
 	return app, s, policy.DispatchRequest{SessionID: session.ID}
+}
+
+func TestNetworkPolicyDistinguishesMatrixFileDelivery(t *testing.T) {
+	app, s, req := builtinFixture(t)
+	s.cfg.Tools.DenyNetwork = true
+	bound := &snapshot{cfg: s.cfg, version: 2}
+	defer bound.close()
+	must(t, app.wireBoundaries(bound, nil))
+	cfg := bound.policyCfg
+	cfg.Rules = []policy.Rule{{Tool: "send_file", Action: policy.Allow}}
+	d, err := policy.NewToolDispatcher(cfg, app.builtinPacks(s, nil)["send_file"].Tools[0])
+	must(t, err)
+	req.Tool = "send_file"
+	req.Args = `{"path":"sample.txt"}`
+	_, err = d.Dispatch(withRunScope(t.Context(), &executionScope{matrix: true}), req)
+	var envelope *policy.ErrorEnvelope
+	if !errors.As(err, &envelope) || envelope.Category != policy.NetworkBlocked {
+		t.Fatalf("Matrix send: %v", err)
+	}
+	local := &executionScope{}
+	_, err = d.Dispatch(withRunScope(t.Context(), local), req)
+	must(t, err)
+	if len(local.files) != 1 {
+		t.Fatal("local output missing")
+	}
 }

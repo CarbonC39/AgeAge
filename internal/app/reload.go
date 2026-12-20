@@ -299,6 +299,7 @@ func (a *application) publish(s *snapshot) (int, bool) {
 		cfg := s.cfg.Matrix
 		cfg.Homeserver, cfg.UserID, cfg.AccessToken = a.matrixIdentity.Homeserver, a.matrixIdentity.UserID, a.matrixIdentity.AccessToken
 		a.matrix.UpdateConfig(cfg, s.cfg.Multimodal)
+		a.matrix.SetAgentName(s.cfg.Agent.Name)
 	}
 	return revoked, true
 }
@@ -355,8 +356,8 @@ func (a *application) reload(ctx context.Context, force, dryRun bool) (ReloadRes
 	}
 	result.RevokedApprovals = revoked
 	result.Applied, result.ConfigVersion, result.ReloadedAt = true, candidate.version, candidate.loadedAt
-	result.AppliedImmediately = []string{"permissions", "matrix admission", "storage limits", "cron settings", "models and tool packs for new runs", "skills and workflows for new runs"}
-	result.AppliedNextSession = []string{"SOUL.md", "AGENT.md", "preloaded memory", "static prompt pack index"}
+	result.AppliedImmediately = []string{"permissions", "matrix admission", "agent name in !status", "storage limits", "cron settings", "models and tool packs for new runs", "skills and workflows for new runs"}
+	result.AppliedNextSession = []string{"agent identity", "SOUL.md", "AGENT.md", "preloaded memory", "static prompt pack index"}
 	return result, nil
 }
 

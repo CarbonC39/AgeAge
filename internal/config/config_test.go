@@ -305,3 +305,48 @@ func TestCheckRejectsPrivateDirSymlinkAndGroupRead(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentConfigAndDefaultSoulTemplate(t *testing.T) {
+	if got := DefaultSoulTemplate(); got != "" {
+		t.Fatalf("DefaultSoulTemplate() = %q, want empty string", got)
+	}
+
+	p := testPaths(t)
+	writeConfig(t, p, `
+[agent]
+name = "  Atlas  "
+aliases = ["  At  ", "ATLAS-BOT", "at", " Atlas-Bot ", "Helper"]
+`)
+	cfg, err := Load(p)
+	must(t, err)
+	if cfg.Agent.Name != "Atlas" {
+		t.Fatalf("Agent.Name = %q, want %q", cfg.Agent.Name, "Atlas")
+	}
+	wantAliases := []string{"At", "ATLAS-BOT", "Helper"}
+	if len(cfg.Agent.Aliases) != len(wantAliases) {
+		t.Fatalf("Agent.Aliases = %v, want %v", cfg.Agent.Aliases, wantAliases)
+	}
+	for i := range wantAliases {
+		if cfg.Agent.Aliases[i] != wantAliases[i] {
+			t.Fatalf("Agent.Aliases[%d] = %q, want %q", i, cfg.Agent.Aliases[i], wantAliases[i])
+		}
+	}
+
+	for _, tc := range []struct {
+		name, source, wantErr string
+	}{
+		{"empty alias", "[agent]\naliases = ['ok', '   ']\n", "agent.aliases entries must be nonempty"},
+		{"name newline", "[agent]\nname = \"Bad\\nName\"\n", "agent.name must not contain control characters"},
+		{"name control", "[agent]\nname = \"Bad\\u0007Name\"\n", "agent.name must not contain control characters"},
+		{"alias cr", "[agent]\naliases = [\"a\\rb\"]\n", "agent.aliases entries must not contain control characters"},
+		{"alias control", "[agent]\naliases = [\"a\\u001fb\"]\n", "agent.aliases entries must not contain control characters"},
+		{"unknown agent key", "[agent]\ndisplay_name = 'x'\n", "unknown configuration keys"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, p, tc.source)
+			if _, err := Load(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}

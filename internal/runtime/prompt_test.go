@@ -123,6 +123,56 @@ func TestBuildStaticSystemPromptNoHardcodedPersonaOrEmptyEnv(t *testing.T) {
 	}
 }
 
+func TestBuildStaticSystemPromptAgentIdentity(t *testing.T) {
+	// Name only when SOUL.md is empty.
+	nameOnly := BuildStaticSystemPrompt(PromptSnapshot{
+		AgentName: "  Atlas\nBot  ",
+		Agent:     "Follow AGENT instructions.",
+	})
+	if !strings.HasPrefix(nameOnly, "# Identity\n\n- Preferred name: Atlas Bot\n\nFollow AGENT instructions.\n\n# AgeAge Runtime\n") {
+		t.Fatalf("unexpected name-only prompt:\n%s", nameOnly)
+	}
+
+	// Aliases only when SOUL.md is empty (case-insensitive order-preserving dedup).
+	aliasesOnly := BuildStaticSystemPrompt(PromptSnapshot{
+		AgentAliases: []string{"At", "  ", "at", "Helper\r\nOne"},
+	})
+	if !strings.HasPrefix(aliasesOnly, "# Identity\n\n- Aliases: At, Helper  One\n\n# AgeAge Runtime\n") {
+		t.Fatalf("unexpected aliases-only prompt:\n%s", aliasesOnly)
+	}
+
+	// Both name and aliases, byte-stable across repeated calls.
+	snap := PromptSnapshot{
+		AgentName:    "Atlas",
+		AgentAliases: []string{"At", "Atlas-Bot"},
+		Agent:        "Be thorough.",
+	}
+	out1 := BuildStaticSystemPrompt(snap)
+	out2 := BuildStaticSystemPrompt(snap)
+	if out1 != out2 {
+		t.Fatalf("prompt is not byte-stable:\n%s\n---\n%s", out1, out2)
+	}
+	if !strings.Contains(out1, "- Preferred name: Atlas\n- Aliases: At, Atlas-Bot") {
+		t.Fatalf("missing name and aliases in prompt:\n%s", out1)
+	}
+
+	// Non-empty SOUL.md suppresses agent.name and agent.aliases completely.
+	withSoul := BuildStaticSystemPrompt(PromptSnapshot{
+		AgentName:    "Atlas",
+		AgentAliases: []string{"At", "Atlas-Bot"},
+		Soul:         "You are Nova.",
+		Agent:        "Be thorough.",
+	})
+	if !strings.HasPrefix(withSoul, "You are Nova.\n\nBe thorough.\n\n# AgeAge Runtime\n") {
+		t.Fatalf("unexpected soul-override prompt:\n%s", withSoul)
+	}
+	for _, forbidden := range []string{"# Identity", "Atlas", "Atlas-Bot", "Preferred name", "Aliases"} {
+		if strings.Contains(withSoul, forbidden) {
+			t.Fatalf("non-empty SOUL.md must suppress %q, got:\n%s", forbidden, withSoul)
+		}
+	}
+}
+
 func TestBuildStaticSystemPromptMemoryPreloadFalse(t *testing.T) {
 	snap := sampleSnapshot()
 	snap.MemoryPreload = false

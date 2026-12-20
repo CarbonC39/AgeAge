@@ -82,6 +82,7 @@ var _ Transport = (*mautrix.Client)(nil)
 type EngineOptions struct {
 	Config      config.MatrixConfig
 	Multimodal  config.MultimodalConfig
+	AgentName   string
 	Store       *store.Store
 	Transport   Transport
 	Media       *MediaClient
@@ -139,6 +140,7 @@ type Engine struct {
 	done                        chan struct{}
 	cfg                         config.MatrixConfig
 	multimodal                  config.MultimodalConfig
+	agentName                   string
 	rooms                       map[string]roomState
 	lastSync                    time.Time
 	nextBatchPresent, connected bool
@@ -202,8 +204,16 @@ func NewEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		slots: make(map[scope]*runSlot), answers: make(map[scope]map[*answerTask]struct{}),
 		typing: make(map[string]*typingRoom),
 	}
+	engine.agentName = strings.TrimSpace(opts.AgentName)
 	engine.UpdateConfig(opts.Config, opts.Multimodal)
 	return engine, nil
+}
+
+// SetAgentName updates the preferred name displayed by !status after a reload.
+func (e *Engine) SetAgentName(name string) {
+	e.mu.Lock()
+	e.agentName = strings.TrimSpace(name)
+	e.mu.Unlock()
 }
 
 // UpdateConfig publishes the current admission and attachment policy after a reload.

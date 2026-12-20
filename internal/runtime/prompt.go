@@ -26,6 +26,8 @@ type PackIndexEntry struct {
 // PromptSnapshot holds the immutable, session-scoped inputs used to render
 // the byte-stable messages[0] system prompt.
 type PromptSnapshot struct {
+	AgentName      string
+	AgentAliases   []string
 	Soul           string
 	Agent          string
 	SandboxSummary string
@@ -79,10 +81,12 @@ type TailContext struct {
 func BuildStaticSystemPrompt(snap PromptSnapshot) string {
 	var sections []string
 
-	// 1. User-defined SOUL.md / AGENT.md (omitted when neither file is provided)
+	// 1. User-defined SOUL.md / fallback agent identity / AGENT.md
 	var identity []string
 	if soul := strings.TrimSpace(snap.Soul); soul != "" {
 		identity = append(identity, soul)
+	} else if agentID := buildAgentIdentity(snap.AgentName, snap.AgentAliases); agentID != "" {
+		identity = append(identity, agentID)
 	}
 	if agent := strings.TrimSpace(snap.Agent); agent != "" {
 		identity = append(identity, agent)
@@ -429,6 +433,46 @@ func BuildCompactionPrompt() string {
 		"## Open Loops",
 		"Unfinished tasks, unanswered questions, pending approvals, and concrete next steps.",
 	}, "\n") + "\n"
+}
+
+func buildAgentIdentity(name string, aliases []string) string {
+	name = sanitizeInline(name)
+	cleanAliases := uniqueCaseInsensitive(aliases)
+	if name == "" && len(cleanAliases) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("# Identity\n\n")
+	switch {
+	case name != "" && len(cleanAliases) > 0:
+		fmt.Fprintf(&b, "- Preferred name: %s\n- Aliases: %s", name, strings.Join(cleanAliases, ", "))
+	case name != "":
+		fmt.Fprintf(&b, "- Preferred name: %s", name)
+	default:
+		fmt.Fprintf(&b, "- Aliases: %s", strings.Join(cleanAliases, ", "))
+	}
+	return b.String()
+}
+
+func uniqueCaseInsensitive(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := sanitizeInline(raw)
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 func sortedUniqueCopy(in []string) []string {

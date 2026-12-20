@@ -149,7 +149,8 @@ func (a *application) wire(s *snapshot, secrets map[string]string) (err error) {
 	s.runtime, err = runtime.NewEngine(runtime.EngineOptions{Store: a.db, Client: s.llmClient,
 		SummaryClient: s.summaryClient, Config: *cfg, Policy: s.policyCfg, Packs: s.packs,
 		MemoryPath: a.paths.MemoryFile(), Usage: s.usage,
-		Prompt: runtime.PromptSnapshot{Soul: s.ext.Soul, Agent: s.ext.Agent,
+		Prompt: runtime.PromptSnapshot{AgentName: cfg.Agent.Name, AgentAliases: cfg.Agent.Aliases,
+			Soul: s.ext.Soul, Agent: s.ext.Agent,
 			SandboxSummary: cfg.Sandbox.Backend + " (network=" + cfg.Sandbox.Network + ")"}})
 	return err
 }

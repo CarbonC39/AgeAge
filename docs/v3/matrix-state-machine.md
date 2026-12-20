@@ -62,7 +62,7 @@ COMMIT
    - A message addresses the bot if **any** of the following holds:
      - Direct room with only bot + user (or configured DM trigger policy), OR
      - `m.mentions.user_ids` contains `bot_user_id`, OR
-     - Plain `body` mentions the bot's localpart/display name/`user_id`, OR
+     - Plain `body` contains the exact full `user_id` (e.g. `@bot:example.org`) at non-identifier boundaries (bare `localpart` and room `displayname` never trigger), OR
      - `formatted_body` contains a `matrix.to` user pill pointing to `bot_user_id`, OR
      - **True** `m.in_reply_to.event_id` targets a bot-authored event (explicitly **excluding** thread fallback `m.relates_to.is_falling_back == true`).
    - Prefix `!` commands are admitted whenever the message starts with `!` and sender authorization passes.

@@ -19,6 +19,17 @@ Online reloads (`!reload`, `ageage reload`, or `SIGHUP`) validate the candidate 
 - `$CONFIG` (`~/.config/ageage/<instance>`) is never mountable as a whole directory (an explicit single-file `$CONFIG/config.toml` entry is allowed).
 - File tools protect the instance’s `$CONFIG/master.key`, `$CONFIG/credentials.toml`, `$DATA/ageage.db` and its SQLite sidecars, `$DATA/staged/`, `$DATA/MEMORY.md`, and the runtime directory containing `instance.lock` and `daemon.sock`. Unrelated files with the same names remain accessible within their grants. The `.git` path component is reserved everywhere.
 
+## `[agent]`
+
+Optional assistant identity settings.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | `""` | Preferred assistant name. Injected into the system prompt only when `SOUL.md` is empty, and displayed as the title in `!status` (falls back to `"AgeAge"` when empty). Must not contain control characters. |
+| `aliases` | string[] | `[]` | Alternate names for the assistant. Trimmed, deduplicated case-insensitively (preserving order), and rejected if empty or containing control characters. Injected into the system prompt only when `SOUL.md` is empty. |
+
+When `SOUL.md` is non-empty, neither `agent.name` nor `agent.aliases` is injected into the system prompt (`SOUL.md` owns the persona completely). Changes to `agent.name` update `!status` immediately on reload; system prompt changes apply on the next session.
+
 ## `[llm]`
 
 | Key | Type | Default | Description |

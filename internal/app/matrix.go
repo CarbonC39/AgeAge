@@ -39,7 +39,8 @@ func (a *application) newMatrix(ctx context.Context) (*matrix.Engine, error) {
 	}
 	cb := matrixCallbacks{a}
 	return matrix.NewEngine(a.ctx, matrix.EngineOptions{Config: a.matrixIdentity, Multimodal: a.active.Load().cfg.Multimodal,
-		Store: a.db, Runtime: cb, Approvals: cb, AskUser: cb, Logger: a.log,
+		AgentName: a.active.Load().cfg.Agent.Name,
+		Store:     a.db, Runtime: cb, Approvals: cb, AskUser: cb, Logger: a.log,
 		AccountKey: a.matrixIdentity.Homeserver + "|" + a.matrixIdentity.UserID})
 }
 

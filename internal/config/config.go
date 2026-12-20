@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
 
 type Config struct {
+	Agent       AgentConfig      `toml:"agent"`
 	LLM         LLMConfig        `toml:"llm"`
 	Matrix      MatrixConfig     `toml:"matrix"`
 	Tools       ToolsConfig      `toml:"tools"`
@@ -26,6 +28,11 @@ type Config struct {
 	MCP         MCPConfig        `toml:"mcp"`
 	Cron        CronConfig       `toml:"cron"`
 	Limits      LimitsConfig     `toml:"limits"`
+}
+
+type AgentConfig struct {
+	Name    string   `toml:"name"`
+	Aliases []string `toml:"aliases"`
 }
 
 type LLMConfig struct {
@@ -217,6 +224,9 @@ func Load(paths InstancePaths) (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if err := c.normalizeAgent(); err != nil {
+		return err
+	}
 	if c.Sandbox.Backend == "none" && c.Sandbox.Network == "deny" {
 		return errors.New("sandbox network isolation requires bwrap")
 	}
@@ -256,6 +266,36 @@ func (c *Config) validate() error {
 		c.Storage.StagedMaxBytes < 0 || c.Storage.StagedTTLDays < 0 || c.Storage.RoomLogMaxPerRoom <= 0 {
 		return errors.New("invalid tool, memory, or storage limit")
 	}
+	return nil
+}
+
+func (c *Config) normalizeAgent() error {
+	name := strings.TrimSpace(c.Agent.Name)
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return errors.New("agent.name must not contain control characters")
+	}
+	c.Agent.Name = name
+	if len(c.Agent.Aliases) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(c.Agent.Aliases))
+	normalized := make([]string, 0, len(c.Agent.Aliases))
+	for _, raw := range c.Agent.Aliases {
+		alias := strings.TrimSpace(raw)
+		if alias == "" {
+			return errors.New("agent.aliases entries must be nonempty")
+		}
+		if strings.ContainsFunc(alias, unicode.IsControl) {
+			return errors.New("agent.aliases entries must not contain control characters")
+		}
+		key := strings.ToLower(alias)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		normalized = append(normalized, alias)
+	}
+	c.Agent.Aliases = normalized
 	return nil
 }
 
@@ -428,11 +468,7 @@ network = "deny"
 }
 
 func DefaultSoulTemplate() string {
-	return `# SOUL
-
-- Role: Helpful personal assistant.
-- Tone: Concise and direct. Reply in the user's language.
-`
+	return ""
 }
 
 func DefaultAgentTemplate() string {

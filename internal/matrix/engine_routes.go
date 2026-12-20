@@ -123,7 +123,7 @@ func (e *Engine) dispatch(ctx context.Context, now time.Time, messages []liveMes
 			msg.text = msg.command.Literal
 		}
 		if msg.wake && msg.text == "" && msg.attachment != nil && msg.msg.FileName == "" &&
-			e.bodyMentions(msg.scope, msg.msg.Body) {
+			e.bodyMentions(msg.msg.Body) {
 			msg.text = msg.msg.Body
 		}
 		e.collect(now, msg)
@@ -182,7 +182,7 @@ func (e *Engine) addressed(ctx context.Context, msg liveMessage) bool {
 	if msg.msg.Mentions != nil && slices.Contains(msg.msg.Mentions.UserIDs, id.UserID(e.bot)) {
 		return true
 	}
-	if e.bodyMentions(msg.scope, msg.msg.Body) || matrixPill(msg.msg.FormattedBody, e.bot) {
+	if e.bodyMentions(msg.msg.Body) || matrixPill(msg.msg.FormattedBody, e.bot) {
 		return true
 	}
 	if msg.replyTo == "" {
@@ -205,12 +205,8 @@ func (e *Engine) addressed(ctx context.Context, msg liveMessage) bool {
 	return err == nil && target != nil && string(target.Sender) == e.bot && target.Unsigned.RedactedBecause == nil
 }
 
-func (e *Engine) bodyMentions(key scope, body string) bool {
-	if mentionsName(body, e.bot) {
-		return true
-	}
-	localpart, _, _ := strings.Cut(strings.TrimPrefix(e.bot, "@"), ":")
-	return mentionsName(body, localpart) || mentionsName(body, e.room(key.room).Members[e.bot].Name)
+func (e *Engine) bodyMentions(body string) bool {
+	return mentionsName(body, e.bot)
 }
 
 func mentionsName(text, name string) bool {
@@ -218,6 +214,23 @@ func mentionsName(text, name string) bool {
 		return false
 	}
 	text, name = strings.ToLower(text), strings.ToLower(name)
+	isWord := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_' || r == '@'
+	}
+	extendsMXID := func(rest string) bool {
+		if rest == "" {
+			return false
+		}
+		r, size := utf8.DecodeRuneInString(rest)
+		if isWord(r) {
+			return true
+		}
+		if r == '.' || r == '-' || r == ':' {
+			next, _ := utf8.DecodeRuneInString(rest[size:])
+			return isWord(next)
+		}
+		return false
+	}
 	for offset := 0; offset < len(text); {
 		index := strings.Index(text[offset:], name)
 		if index < 0 {
@@ -225,12 +238,8 @@ func mentionsName(text, name string) bool {
 		}
 		start := offset + index
 		end := start + len(name)
-		isWord := func(r rune) bool {
-			return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_' || r == '@'
-		}
 		before, _ := utf8.DecodeLastRuneInString(text[:start])
-		after, _ := utf8.DecodeRuneInString(text[end:])
-		if !isWord(before) && !isWord(after) {
+		if !isWord(before) && !extendsMXID(text[end:]) {
 			return true
 		}
 		offset = end
@@ -541,6 +550,7 @@ func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (For
 				state = "Stopping"
 			}
 		}
+		agentName := e.agentName
 		e.mu.Unlock()
 		var status StatusMetrics
 		if provider, ok := e.runtime.(interface {
@@ -548,7 +558,7 @@ func (e *Engine) command(ctx context.Context, input TurnInput, cmd Command) (For
 		}); ok {
 			status = provider.StatusMetrics(ctx)
 		}
-		return formatStatus(state, e.SyncStatus(), status), nil
+		return formatStatus(agentName, state, e.SyncStatus(), status), nil
 	case "reload":
 		e.reloadMu.Lock()
 		defer e.reloadMu.Unlock()
@@ -709,7 +719,11 @@ type StatusMetrics struct {
 	RecentErrorAt                time.Time
 }
 
-func formatStatus(state string, sync SyncStatus, status StatusMetrics) FormattedMessage {
+func formatStatus(agentName, state string, sync SyncStatus, status StatusMetrics) FormattedMessage {
+	title := strings.TrimSpace(agentName)
+	if title == "" {
+		title = "AgeAge"
+	}
 	syncState := "Offline"
 	if sync.Connected {
 		syncState = "Connected"
@@ -731,11 +745,11 @@ func formatStatus(state string, sync SyncStatus, status StatusMetrics) Formatted
 		recent = "Recent error · daemon operation failed at " + status.RecentErrorAt.UTC().Format(time.RFC3339)
 	}
 	lines := []string{" · " + state, usage, "Sync · " + syncState, disk, recent}
-	body := "AgeAge" + strings.Join(lines, "\n")
+	body := title + strings.Join(lines, "\n")
 	for i, line := range lines {
 		lines[i] = html.EscapeString(line)
 	}
-	return FormattedMessage{Body: body, HTML: "<strong>AgeAge</strong>" + strings.Join(lines, "<br/>")}
+	return FormattedMessage{Body: body, HTML: "<strong>" + html.EscapeString(title) + "</strong>" + strings.Join(lines, "<br/>")}
 }
 
 func formatByteSize(n int64) string {

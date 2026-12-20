@@ -414,14 +414,25 @@ func TestProgressCardToolUpdatesAndSummary(t *testing.T) {
 
 func TestFormatStatus(t *testing.T) {
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	msg := formatStatus("Working", SyncStatus{Connected: true, LastSyncAt: at}, StatusMetrics{
+	msg := formatStatus("", "Working", SyncStatus{Connected: true, LastSyncAt: at}, StatusMetrics{
 		Available: true, StorageAvailable: true, LastPromptTokens: 123, CacheHitRatio: 0.75,
 		ActiveRuns: 1, DiskBytes: 8192, StagedBytes: 4096, RecentErrorAt: at,
 	})
+	if !strings.HasPrefix(msg.Body, "AgeAge · Working\n") || !strings.HasPrefix(msg.HTML, "<strong>AgeAge</strong>") {
+		t.Fatalf("expected default AgeAge title: %+v", msg)
+	}
 	for _, part := range []string{"cache_hit_ratio 0.75", "last_prompt_tokens 123", "Sync · Connected",
 		"Disk 8.0 KiB · staged 4.0 KiB", "Recent error · daemon operation failed at 2026-01-02T03:04:05Z"} {
 		if !strings.Contains(msg.Body, part) || !strings.Contains(msg.HTML, part) {
 			t.Fatalf("missing %q: %+v", part, msg)
 		}
+	}
+
+	custom := formatStatus("Atlas & <Co>", "Ready", SyncStatus{}, StatusMetrics{})
+	if !strings.HasPrefix(custom.Body, "Atlas & <Co> · Ready\n") {
+		t.Fatalf("unexpected custom status body: %+v", custom)
+	}
+	if !strings.HasPrefix(custom.HTML, "<strong>Atlas &amp; &lt;Co&gt;</strong>") {
+		t.Fatalf("expected HTML-escaped custom status title: %+v", custom)
 	}
 }

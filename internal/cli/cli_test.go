@@ -70,8 +70,8 @@ func TestInitAndConfigCheck(t *testing.T) {
 		}
 	}
 	soul, err := os.ReadFile(filepath.Join(paths.ExtDir(), "SOUL.md"))
-	if err != nil || string(soul) != config.DefaultSoulTemplate() {
-		t.Fatalf("SOUL.md template mismatch: %v", err)
+	if err != nil || string(soul) != "" || string(soul) != config.DefaultSoulTemplate() {
+		t.Fatalf("SOUL.md template mismatch: got %q, err %v", string(soul), err)
 	}
 	agent, err := os.ReadFile(filepath.Join(paths.ExtDir(), "AGENT.md"))
 	if err != nil || string(agent) != config.DefaultAgentTemplate() {

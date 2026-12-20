@@ -1,6 +1,10 @@
 # AgeAge instance configuration. Edit the model and enable the packs you use.
 # Secrets accept env:NAME or cred:name. See env.example and ageage cred --help.
 
+[agent]
+name = ""                      # Preferred assistant name (used in prompt when SOUL.md is empty and in !status)
+aliases = []                   # Alternate names (used in prompt when SOUL.md is empty)
+
 [llm]
 provider = "openai"            # "openai" or "gemini"
 base_url = ""                  # Use the provider's default endpoint

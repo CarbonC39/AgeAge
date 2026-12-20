@@ -1214,6 +1214,52 @@ func TestStatusOnlyReportsCurrentThread(t *testing.T) {
 	if !strings.HasPrefix(msg["body"].(string), "AgeAge · Ready\n") || !strings.Contains(msg["formatted_body"].(string), "<br/>Sync · Connected") {
 		t.Fatalf("unexpected room status: %v", msg)
 	}
+	r.e.SetAgentName("Atlas & <Bot>")
+	r.sync(t, 2, textEvent(t, "$status2", testUser, "!status"))
+	msg = waitMessage(t, r)
+	if !strings.HasPrefix(msg["body"].(string), "Atlas & <Bot> · Ready\n") || !strings.HasPrefix(msg["formatted_body"].(string), "<strong>Atlas &amp; &lt;Bot&gt;</strong>") {
+		t.Fatalf("unexpected custom room status: %v", msg)
+	}
+}
+
+func TestGroupWakeRequiresExplicitMention(t *testing.T) {
+	r := newRig(t, func(o *EngineOptions) {
+		o.Config.UserID = "@a:example.org"
+		o.AccountKey = "@a:example.org"
+	})
+	botMember := jsonEvent(t, `{"type":"m.room.member","state_key":"@a:example.org","content":{"membership":"join","displayname":"AgeAge"}}`)
+	r.sync(t, 4, botMember)
+
+	// Bare localpart, bare displayname, and non-boundary MXID substrings must NOT wake the bot.
+	ignored := []*event.Event{
+		textEvent(t, "$localpart", testUser, "I have a question about a option"),
+		textEvent(t, "$displayname", testUser, "AgeAge hello"),
+		textEvent(t, "$prefix", testUser, "foo@a:example.org hello"),
+		textEvent(t, "$suffix-domain", testUser, "@a:example.org.evil hello"),
+		textEvent(t, "$suffix-hyphen", testUser, "@a:example.org-test hello"),
+		textEvent(t, "$suffix-port", testUser, "@a:example.org:8448 hello"),
+	}
+	r.sync(t, 4, ignored...)
+	select {
+	case got := <-r.rt.turns:
+		t.Fatalf("unexpected wake-up for unaddressed group message: %+v", got)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Exact full MXID mentions at valid boundaries DO wake the bot.
+	for _, tc := range []struct {
+		id, body string
+	}{
+		{"$mxid-start", "@a:example.org hello"},
+		{"$mxid-punct", "hello @a:example.org!"},
+		{"$mxid-parens", "(@a:example.org)"},
+		{"$mxid-period", "hello @a:example.org."},
+	} {
+		r.sync(t, 4, textEvent(t, tc.id, testUser, tc.body))
+		if got := receive(t, r.rt.turns); got.EventID != tc.id {
+			t.Fatalf("body %q: got EventID %q, want %q", tc.body, got.EventID, tc.id)
+		}
+	}
 }
 
 func TestAttachmentLimitKeepsTextAndOtherFiles(t *testing.T) {
